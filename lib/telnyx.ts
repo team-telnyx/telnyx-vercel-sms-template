@@ -283,7 +283,8 @@ export async function verifyTelnyxWebhook<T = unknown>(rawBody: string, headers:
  */
 export function checkSendPassword(given: unknown, expected = process.env.SEND_FORM_PASSWORD): boolean {
   if (!expected || typeof given !== "string") return false;
-  // Compare SHA-256 digests: always 32 bytes, so not even the length leaks.
-  const digest = (s: string) => crypto.createHash("sha256").update(s, "utf8").digest();
-  return crypto.timingSafeEqual(digest(given), digest(expected));
+  // Compare fixed-length scrypt keys (32 bytes), so not even the length leaks.
+  // A low cost is enough here: nothing is stored, and attempts are rate-limited.
+  const key = (s: string) => crypto.scryptSync(s, "telnyx-send-form", 32, { N: 1024 });
+  return crypto.timingSafeEqual(key(given), key(expected));
 }
