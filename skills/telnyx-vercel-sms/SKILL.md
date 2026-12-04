@@ -97,21 +97,36 @@ This pulls the Development environment. If you connected only some environments,
 
 | Variable | What it is |
 | --- | --- |
-| `TELNYX_TOKEN_URL` | Where server code exchanges the deployment's Vercel OIDC token for a short-lived Telnyx token (about an hour; send and read messages only). Not a secret. No Telnyx API key is stored in the project. |
-| `VERCEL_OIDC_TOKEN` | Written by `vercel env pull` for local work (valid 12 hours). On Vercel, read it with `getVercelOidcToken()` from `@vercel/oidc`. Never send it to the Telnyx API. |
+| `TELNYX_SERVICE_ACCOUNT_ID` | The number's Telnyx service account. Server code sends with the deployment's Vercel OIDC token for the audience `https://api.telnyx.com/v2/iam/service_accounts/<TELNYX_SERVICE_ACCOUNT_ID>` (`getVercelOidcToken({ audience })` from `@vercel/oidc`), straight to the Telnyx API: no exchange. Send and read messages only. Not a secret. No Telnyx API key is stored in the project. |
+| `TELNYX_TOKEN_URL` | Fallback: where server code exchanges the deployment's Vercel OIDC token for a short-lived Telnyx token (about an hour; send and read messages only). Not a secret. |
+| `VERCEL_OIDC_TOKEN` | Written by `vercel env pull` for local work (valid 12 hours). On Vercel, read it with `getVercelOidcToken()` from `@vercel/oidc`. Never send it to the Telnyx API as is: only a token re-issued for the service-account audience above. |
 | `TELNYX_PHONE_NUMBER` | The number to send from, in E.164 (`+1...`). Only present after the identity check. |
 | `TELNYX_MESSAGING_PROFILE_ID` | Optional. The messaging profile the number belongs to. Not needed to send: Telnyx picks it from the `from` number, so don't pass `messaging_profile_id`. |
 | `TELNYX_MESSAGING_WEBHOOK_URL` | Where Telnyx sends incoming texts and delivery receipts. Present once the number is assigned and a webhook is set (your `webhook_url`, or a connected project). |
 | `TELNYX_PUBLIC_KEY` | Base64 Ed25519 public key for checking webhook signatures. Can arrive with the number rather than at install. |
 | `TELNYX_DASHBOARD_URL` | When present: a link that opens the Telnyx dashboard through Vercel sign-in. Append `?to=messaging` (10DLC registration) or `?to=verify` (identity check). Fine to show in a page; it still needs Vercel sign-in. |
 
-Before the identity check passes, expect only `TELNYX_TOKEN_URL` and `TELNYX_DASHBOARD_URL`, and maybe `TELNYX_PUBLIC_KEY`. Don't rename these or commit `.env.local`.
+Before the identity check passes, expect only `TELNYX_SERVICE_ACCOUNT_ID`, `TELNYX_TOKEN_URL` and `TELNYX_DASHBOARD_URL`, and maybe `TELNYX_PUBLIC_KEY`. Don't rename these or commit `.env.local`.
 
 Numbers added before the switch to OIDC may still have `TELNYX_API_KEY`. If it's set, use it as the bearer token instead of exchanging; it disappears once the number is moved to OIDC.
 
 ## 5. Send a text
 
-From a terminal, after `vercel env pull` (load the file first, for example `set -a; . ./.env.local; set +a`), get a token, then send:
+From a terminal, after `vercel env pull` (load the file first, for example `set -a; . ./.env.local; set +a`), get a token, then send. With `TELNYX_SERVICE_ACCOUNT_ID`, Vercel re-issues your OIDC token for the Telnyx audience:
+
+```sh
+TELNYX_TOKEN=$(curl -s -X POST https://oidc.vercel.com/~token \
+  -H 'content-type: application/json' \
+  -d "{\"token\":\"$VERCEL_OIDC_TOKEN\",\"aud\":\"https://api.telnyx.com/v2/iam/service_accounts/$TELNYX_SERVICE_ACCOUNT_ID\"}" \
+  | jq -r .token)
+
+curl -X POST https://api.telnyx.com/v2/messages \
+  -H "Authorization: Bearer $TELNYX_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d "{\"from\":\"$TELNYX_PHONE_NUMBER\",\"to\":\"+14155550123\",\"text\":\"Hello from Vercel\"}"
+```
+
+Without `TELNYX_SERVICE_ACCOUNT_ID` (or if Telnyx answers 401 to that token), exchange at `TELNYX_TOKEN_URL` instead:
 
 ```sh
 TELNYX_TOKEN=$(curl -s -X POST "$TELNYX_TOKEN_URL" \
@@ -194,6 +209,7 @@ You can't register for the user, and code changes don't speed it up. Most reject
 | HTTP **403** from `TELNYX_TOKEN_URL` (`not_connected`) | This project isn't connected to the number in the environment it runs in | Connect it for that environment (`vercel integration resource connect <resource-name> --yes`), then redeploy. |
 | HTTP **401** from `TELNYX_TOKEN_URL` | The Vercel OIDC token is missing or expired | On Vercel, read it per request with `getVercelOidcToken()`. Locally, run `vercel env pull .env.local` again (it lasts 12 hours). |
 | HTTP **403** from the Telnyx API | The token only allows sending and reading messages. Numbers, profiles, billing and other endpoints are refused | Use the API only for `/v2/messages`. Manage everything else in the Telnyx dashboard or in Vercel. |
+| HTTP **401** from the Telnyx API with the direct token (`TELNYX_SERVICE_ACCOUNT_ID`) | Telnyx doesn't accept this project's token: the audience isn't exactly `https://api.telnyx.com/v2/iam/service_accounts/<TELNYX_SERVICE_ACCOUNT_ID>`, the token expired, the project was connected in the last few minutes, or it isn't connected to the number in this environment | Check the audience; connect the number for this environment; meanwhile fall back to `TELNYX_TOKEN_URL` (the template does). |
 | HTTP **401** from the Telnyx API | The short-lived token expired or was revoked, or an old `TELNYX_API_KEY` was revoked | Get a new token from `TELNYX_TOKEN_URL` and retry once. If an old `TELNYX_API_KEY` is still set, redeploy so the project picks up the current variables. |
 | `/api/telnyx/inbound` answers 401 | `TELNYX_PUBLIC_KEY` missing from this deployment, body parsed before verifying, or the request isn't from Telnyx | Redeploy after connecting. Verify against the raw `req.text()` body. |
 | No inbound requests at all | Route not at `app/api/telnyx/inbound`, not deployed to production, production protected, or a custom `webhook_url` points elsewhere | Check `TELNYX_MESSAGING_WEBHOOK_URL` (after `vercel env pull`) and deploy the route to production. |

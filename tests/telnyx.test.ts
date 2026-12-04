@@ -358,3 +358,72 @@ describe("getTelnyxToken (Vercel OIDC)", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });
+
+describe("getTelnyxToken (direct Vercel OIDC, TELNYX_SERVICE_ACCOUNT_ID)", () => {
+  const TOKEN_URL = "https://vercel.telnyx.com/api/token";
+  const SA = "4c0ffee0-0000-4000-8000-000000000001";
+  const AUD = `https://api.telnyx.com/v2/iam/service_accounts/${SA}`;
+  const unauthorized = () => telnyxReply(401, { errors: [{ code: "10009", detail: "Authentication failed" }] });
+  const tokenReply = (token: string) =>
+    telnyxReply(200, { token, tokenType: "Bearer", expiresAt: new Date(Date.now() + 3_600_000).toISOString() });
+  const auth = (i: number) => new Headers(fetchMock.mock.calls[i][1].headers).get("authorization");
+
+  beforeEach(() => {
+    vi.stubEnv("TELNYX_API_KEY", "");
+    vi.stubEnv("TELNYX_TOKEN_URL", TOKEN_URL);
+    vi.stubEnv("TELNYX_SERVICE_ACCOUNT_ID", SA);
+    oidcMock.mockReset();
+    oidcMock.mockImplementation(async (opts?: { audience?: string }) =>
+      opts?.audience === AUD ? "VERCEL_OIDC_FOR_TELNYX" : "VERCEL_OIDC_TEST",
+    );
+  });
+
+  it("sends with the deployment's Vercel OIDC token for the service account: no exchange", async () => {
+    fetchMock.mockResolvedValueOnce(telnyxReply(200, sent));
+    const msg = await sendSms("+14155550123", "hi");
+    expect(msg.id).toBe("msg-1");
+    expect(oidcMock).toHaveBeenCalledWith({ audience: AUD });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(String(fetchMock.mock.calls[0][0])).toBe("https://api.telnyx.com/v2/messages");
+    expect(auth(0)).toBe("Bearer VERCEL_OIDC_FOR_TELNYX");
+    await expect(getTelnyxToken()).resolves.toBe("VERCEL_OIDC_FOR_TELNYX");
+  });
+
+  it("on a 401 falls back to the exchange, and skips direct for 10 minutes", async () => {
+    fetchMock
+      .mockResolvedValueOnce(unauthorized())
+      .mockResolvedValueOnce(tokenReply("TNX_SHORT_1"))
+      .mockResolvedValueOnce(telnyxReply(200, sent))
+      .mockResolvedValueOnce(telnyxReply(200, sent));
+    await sendSms("+14155550123", "a");
+    expect(String(fetchMock.mock.calls[1][0])).toBe(TOKEN_URL);
+    expect(auth(2)).toBe("Bearer TNX_SHORT_1");
+    await sendSms("+14155550123", "b");
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+    expect(auth(3)).toBe("Bearer TNX_SHORT_1");
+  });
+
+  it("falls back to TELNYX_API_KEY when the project still has one", async () => {
+    vi.stubEnv("TELNYX_API_KEY", "KEY_LEGACY");
+    fetchMock.mockResolvedValueOnce(unauthorized()).mockResolvedValueOnce(telnyxReply(200, sent));
+    await sendSms("+14155550123", "hi");
+    expect(auth(0)).toBe("Bearer VERCEL_OIDC_FOR_TELNYX");
+    expect(auth(1)).toBe("Bearer KEY_LEGACY");
+  });
+
+  it("passes the 401 on when there is nothing to fall back to", async () => {
+    vi.stubEnv("TELNYX_TOKEN_URL", "");
+    fetchMock.mockResolvedValueOnce(unauthorized());
+    const err = await sendSms("+14155550123", "hi").catch((e) => e);
+    expect(err).toBeInstanceOf(TelnyxError);
+    expect(err.status).toBe(401);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not fall back on other errors", async () => {
+    fetchMock.mockResolvedValueOnce(telnyxReply(403, { errors: [{ code: "10010", detail: "Not permitted" }] }));
+    const err = await sendSms("+14155550123", "hi").catch((e) => e);
+    expect(err.status).toBe(403);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+});

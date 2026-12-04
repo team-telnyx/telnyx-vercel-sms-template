@@ -2,9 +2,12 @@
  * Telnyx helpers for this template, built on the official `telnyx` SDK:
  * send an SMS, and verify the Ed25519 signature Telnyx puts on every webhook.
  *
- * No long-lived API key is stored in the project. The deployment's Vercel
- * OIDC token is exchanged at TELNYX_TOKEN_URL for a short-lived Telnyx token
- * (about an hour) that can only send and read messages.
+ * No long-lived API key is stored in the project. With
+ * TELNYX_SERVICE_ACCOUNT_ID set, the deployment's own Vercel OIDC token,
+ * addressed to the number's Telnyx service account, is the bearer token:
+ * Telnyx accepts it from the projects connected to the number. Otherwise it
+ * is exchanged at TELNYX_TOKEN_URL for a short-lived Telnyx token (about an
+ * hour). Either way the token can only send and read messages.
  */
 import crypto from "node:crypto";
 import { getVercelOidcToken } from "@vercel/oidc";
@@ -44,29 +47,81 @@ const AUDIENCE = "https://vercel.telnyx.com";
 let cached: { token: string; expiresAt: number } | null = null;
 let inFlight: Promise<string> | null = null;
 
+/** The audience Telnyx accepts a Vercel OIDC token with, for one service account. */
+export function telnyxAudience(serviceAccountId: string): string {
+  return `https://api.telnyx.com/v2/iam/service_accounts/${serviceAccountId}`;
+}
+
+/**
+ * Where the bearer token comes from, in order of preference:
+ * - direct: this deployment's Vercel OIDC token for TELNYX_SERVICE_ACCOUNT_ID
+ * - key: TELNYX_API_KEY, if the project still has one (numbers added before
+ *   the switch to OIDC)
+ * - exchange: a short-lived token from TELNYX_TOKEN_URL
+ */
+type Source = "direct" | "key" | "exchange";
+
+/** After Telnyx refuses the direct token, use the next source for this long. */
+const DIRECT_RETRY_MS = 10 * 60 * 1000;
+let directRefusedUntil = 0;
+
 /** Tests only: forget the cached token. */
 export function resetTelnyxTokenForTests() {
   cached = null;
   inFlight = null;
+  directRefusedUntil = 0;
 }
 
-/**
- * The bearer token for Telnyx API calls.
- *
- * - TELNYX_API_KEY, if the project still has one (numbers added before the
- *   switch to OIDC).
- * - Otherwise a short-lived token from TELNYX_TOKEN_URL, in exchange for this
- *   deployment's Vercel OIDC token. It is cached in memory and renewed 5
- *   minutes before it expires; concurrent callers share one request.
- */
-export async function getTelnyxToken(): Promise<string> {
-  const key = process.env.TELNYX_API_KEY?.trim();
-  if (key) return key;
+function sources(): Source[] {
+  const list: Source[] = [];
+  if (process.env.TELNYX_SERVICE_ACCOUNT_ID?.trim() && directRefusedUntil <= Date.now()) list.push("direct");
+  if (process.env.TELNYX_API_KEY?.trim()) list.push("key");
+  // With nothing else set, the exchange says what to do.
+  if (process.env.TELNYX_TOKEN_URL?.trim() || !list.length) list.push("exchange");
+  return list;
+}
+
+async function tokenFrom(source: Source): Promise<string> {
+  if (source === "key") return process.env.TELNYX_API_KEY?.trim() as string;
+  if (source === "direct") return directToken();
   if (cached && cached.expiresAt - REFRESH_BEFORE_MS > Date.now()) return cached.token;
   inFlight ??= fetchTelnyxToken().finally(() => {
     inFlight = null;
   });
   return inFlight;
+}
+
+/** @vercel/oidc caches the token per audience and renews it before it expires. */
+async function directToken(): Promise<string> {
+  const id = process.env.TELNYX_SERVICE_ACCOUNT_ID?.trim() as string;
+  try {
+    return await getVercelOidcToken({ audience: telnyxAudience(id) });
+  } catch {
+    throw new TelnyxError(
+      "No Vercel OIDC token is available. Vercel provides one to every deployment; locally, run `vercel env pull .env.local` to get VERCEL_OIDC_TOKEN.",
+      500,
+    );
+  }
+}
+
+/**
+ * The bearer token for Telnyx API calls, from the first source that gives
+ * one (see Source). The exchanged token is cached in memory and renewed 5
+ * minutes before it expires; concurrent callers share one request.
+ */
+export async function getTelnyxToken(): Promise<string> {
+  return (await firstToken(sources())).token;
+}
+
+async function firstToken(list: Source[]): Promise<{ source: Source; token: string; rest: Source[] }> {
+  for (let i = 0; i < list.length; i++) {
+    try {
+      return { source: list[i], token: await tokenFrom(list[i]), rest: list.slice(i + 1) };
+    } catch (err) {
+      if (i === list.length - 1) throw err;
+    }
+  }
+  throw new TelnyxError("No Telnyx credential is available.", 500);
 }
 
 type TokenReply = { token?: string; expiresAt?: string; error?: { code?: string; message?: string } };
@@ -108,21 +163,39 @@ async function fetchTelnyxToken(): Promise<string> {
   return body.token;
 }
 
+const isUnauthorized = (err: unknown) => err instanceof APIError && err.status === 401;
+
 /**
- * Run a Telnyx call with the current token. A short-lived token can be
- * revoked early (a rotation in Vercel): on a 401, drop it, exchange again
- * once and retry once. A 401 means Telnyx refused the request, so nothing
- * was sent twice. A TELNYX_API_KEY is never retried.
+ * Run a Telnyx call with the current token. A 401 means Telnyx refused the
+ * request, so nothing was sent twice:
+ * - direct: Telnyx doesn't accept this project's token yet (just connected,
+ *   or an environment the number isn't connected for). Use the next source,
+ *   and skip direct for 10 minutes.
+ * - exchange: the short-lived token can be revoked early (a rotation in
+ *   Vercel): drop it, exchange again once and retry once.
+ * - key: a TELNYX_API_KEY is never retried.
  */
 async function withTelnyxToken<T>(call: (token: string) => Promise<T>): Promise<T> {
-  const token = await getTelnyxToken();
+  let { source, token, rest } = await firstToken(sources());
+  if (source === "direct") {
+    try {
+      return await call(token);
+    } catch (err) {
+      if (!isUnauthorized(err) || !rest.length) throw err;
+      directRefusedUntil = Date.now() + DIRECT_RETRY_MS;
+      try {
+        ({ source, token } = await firstToken(rest));
+      } catch {
+        throw err;
+      }
+    }
+  }
   try {
     return await call(token);
   } catch (err) {
-    const usesKey = Boolean(process.env.TELNYX_API_KEY?.trim());
-    if (usesKey || !(err instanceof APIError) || err.status !== 401) throw err;
+    if (source !== "exchange" || !isUnauthorized(err)) throw err;
     if (cached?.token === token) cached = null;
-    return call(await getTelnyxToken());
+    return call(await tokenFrom("exchange"));
   }
 }
 
