@@ -7,10 +7,32 @@
 export const PER_NUMBER_SENDS = 3;
 export const PER_NUMBER_WINDOW_MS = 10 * 60_000;
 
-/** Texts this deployment may send per UTC day from the page. Override with DAILY_SEND_LIMIT. */
+/** PONG replies to one phone in the same window, so texting PING in a loop can't run up the bill. */
+export const PER_SENDER_PONGS = 3;
+
+/**
+ * Texts this deployment may send per UTC day: the page's sends, password
+ * sends and PONG replies together. Override with DAILY_SEND_LIMIT.
+ */
 export function dailySends(): number {
   return Number(process.env.DAILY_SEND_LIMIT) || 25;
 }
+
+/** Password attempts per IP address in the same window. */
+export const PASSWORD_ATTEMPTS = 10;
+
+/** New browser sessions (pairing codes) per IP address in the same window. */
+export const SESSIONS_PER_IP = 20;
+
+/** The counter key for today's sends (UTC). */
+export const dayKey = () => `rl:day:${new Date().toISOString().slice(0, 10).replace(/-/g, "")}`;
+
+/** The counter key for `what` in the current 10-minute window. */
+export const windowKey = (what: string) => `rl:${what}:${Math.floor(Date.now() / PER_NUMBER_WINDOW_MS)}`;
+
+/** How long window and day counters are kept, in seconds. */
+export const WINDOW_TTL_S = PER_NUMBER_WINDOW_MS / 1000 + 60;
+export const DAY_TTL_S = 24 * 60 * 60 + 2 * 3600;
 
 /** One SMS segment. */
 export const MAX_TEXT = 160;

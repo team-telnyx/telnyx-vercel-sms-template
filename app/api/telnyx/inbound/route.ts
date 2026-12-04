@@ -1,9 +1,12 @@
 import { after } from "next/server";
 import { last4 } from "@/lib/format";
+import { dailySends, DAY_TTL_S, dayKey, PER_SENDER_PONGS, WINDOW_TTL_S, windowKey } from "@/lib/limits";
 import { parseInbound } from "@/lib/pairing";
 import { classify } from "@/lib/status";
 import {
+  bump,
   claimPairing,
+  count,
   firstSeen,
   numberHash,
   pushFeed,
@@ -103,17 +106,20 @@ export async function POST(req: Request) {
   // Replies go to US numbers only (the messaging profile allows US
   // destinations only). Before your 10DLC campaign is approved, US carriers
   // block the reply to ordinary US mobiles; it still reaches Telnyx numbers.
+  // PONGs are capped per phone (3 per 10 minutes) and count toward the
+  // deployment's daily send cap, so PING in a loop can't run up the bill.
   let pong: { id: string; status: ReturnType<typeof classify> } | null = null;
   if (kind === "ping" && !US_E164.test(from)) {
     // A non-US phone: the messaging profile only texts US numbers, so don't
     // try (Telnyx would refuse it). Say so in the feed instead.
     items.unshift({ id: `${id}:nonus`, dir: "in", last4: shown, nh, text: "", at: now, kind: "nonus" });
-  } else if (kind === "ping") {
+  } else if (kind === "ping" && (await pongAllowed(from))) {
     // Await the reply: Vercel stops the function soon after the response is
     // sent, and the reply is the part that must not be lost.
     try {
       const msg = await sendSms(from, PONG);
       if (msg.id) pong = { id: msg.id, status: classify({ status: msg.to?.[0]?.status }) };
+      after(() => Promise.all([bump(windowKey(`pong:${from}`), WINDOW_TTL_S), bump(dayKey(), DAY_TTL_S)]));
     } catch (e) {
       console.error("PONG reply failed", e instanceof Error ? e.message : e);
       if (e instanceof TelnyxError) pong = { id: `${id}:pong`, status: classify({ syncError: e }) };
@@ -135,4 +141,11 @@ export async function POST(req: Request) {
     await pushFeed(items);
   });
   return Response.json({ ok: true });
+}
+
+async function pongAllowed(from: string): Promise<boolean> {
+  const [recent, today] = await Promise.all([count(windowKey(`pong:${from}`)), count(dayKey())]);
+  if (recent < PER_SENDER_PONGS && today < dailySends()) return true;
+  console.log("PONG skipped: send limit reached", last4(from));
+  return false;
 }

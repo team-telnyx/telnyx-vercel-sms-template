@@ -9,7 +9,7 @@ export function RegisterCta({ href, docsHref }: { href: string; docsHref: string
       </p>
       <div className="actions">
         <a className="btn btn-primary" href={href}>
-          Register for US messaging
+          Register for US texting
         </a>
         <a className="link" href={docsHref}>
           Costs and timing

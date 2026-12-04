@@ -27,9 +27,11 @@ Add a Telnyx US SMS number to this project using the Vercel CLI.
 2. Find the integration with `vercel integration discover telnyx` and check the
    plan and options with `vercel integration add telnyx/phone-number --help`.
 3. Link this directory with `vercel link`, then run
-   `vercel integration add telnyx/phone-number --billing-plan telnyx-prepaid`.
-   If the CLI stops with a link to accept terms or add credit, give me the link,
-   wait for me, then run the next command it suggests.
+   `vercel integration add telnyx/phone-number --billing-plan telnyx-prepaid`
+   (CLI 55 and older call the flag `--plan`: use `--plan telnyx-prepaid` if
+   `--billing-plan` is refused). If the CLI stops with a link to accept terms
+   or add credit, give me the link, wait for me, then run the next command it
+   suggests.
 4. Ask me to complete the identity check (`vercel integration open telnyx`) and wait
    until TELNYX_PHONE_NUMBER is set.
 5. Make sure the number is connected to this project, run `vercel env pull .env.local`,
@@ -55,7 +57,7 @@ The agent can't accept the terms, pay or do the identity check for you. It will 
 3. Redeploy the project from the **Deployments** tab so it picks up the new variables.
 4. Scan the QR code or tap **Open Messages**, and send the text. It appears on the page, and the app replies PONG (to US phones only; texts from other countries still pair and show up).
 
-To text US mobile phones, select **Register for US messaging** on the page. Until your campaign is approved, the page shows replies as held by the carrier.
+Until your US messaging campaign is approved, texts to US mobile phones are held by the carrier. The page shows them that way, with a **Register for US texting** button that opens **US registration** in Telnyx.
 
 To add Telnyx to an existing project, add it from the Marketplace and connect the phone number to your project. Then copy `app/api/telnyx/inbound/route.ts` and `lib/telnyx.ts` into your app.
 
@@ -69,11 +71,11 @@ To add Telnyx to an existing project, add it from the Marketplace and connect th
 The send form has no password, and it's still safe on a public URL:
 
 - **It only texts a phone that texted first.** The page shows a one-time code (`PING 4F7K`). When a phone texts that code to your number, the webhook links the phone to that browser. The send route reads the recipient from the browser's session, never from the request, so a visitor can only text their own phone.
-- **Limits.** 3 texts per phone per 10 minutes, 25 texts per day per deployment (`DAILY_SEND_LIMIT` changes it), 160 characters each. They're in `lib/limits.ts`.
+- **Limits.** 3 texts per phone per 10 minutes, 25 texts per day per deployment (`DAILY_SEND_LIMIT` changes it), 160 characters each. PONG replies count toward the daily limit too, with at most 3 per phone per 10 minutes, and each IP address can start 20 new sessions per 10 minutes. They're in `lib/limits.ts`.
 - **STOP is honoured.** Telnyx handles STOP, START and HELP on your messaging profile and sends the confirmation. The app never replies to them, and it won't text a phone that opted out.
 - **Message text stays private.** Anyone with the link sees that a text arrived, with the number masked to its last 4 digits. Only the browser linked to a phone sees that phone's messages.
 
-To text any US number from the page, set `SEND_FORM_PASSWORD` on the project and redeploy. A **Send to any US number** section appears that asks for it.
+To text any US number from the page, set `SEND_FORM_PASSWORD` on the project and redeploy. A **Send to any US number** section appears that asks for it. Use a long random password (for example `openssl rand -base64 24`): anyone who knows it can text any US number from your balance. These sends count toward the daily limit, and each IP address gets 10 password attempts per 10 minutes.
 
 ## Where messages are kept
 
@@ -93,9 +95,9 @@ Everything that touches the cache is in `lib/store.ts`. Swap it for a database, 
 | `TELNYX_MESSAGING_PROFILE_ID` | The integration, after the identity check | Optional. You don't need it to send: Telnyx picks the profile from the `from` number. |
 | `TELNYX_MESSAGING_WEBHOOK_URL` | The integration, after the identity check, once the number is connected to a project with Production or you set an inbound webhook URL on it | Where this number's incoming texts and delivery receipts go. When you connect a project with Production, it's that project's `/api/telnyx/inbound` route. If more than one production project uses the number, texts go to one of them, and you choose which in Telnyx. |
 | `TELNYX_PUBLIC_KEY` | The integration, after the identity check (it can take up to an hour after the number arrives) | The Ed25519 key that verifies webhook signatures |
-| `TELNYX_DASHBOARD_URL` | The integration | Opens your Telnyx dashboard through Vercel sign-in, for the **Open Telnyx** and **Register for US messaging** buttons. Without it, they open the Telnyx integration page in Vercel. |
+| `TELNYX_DASHBOARD_URL` | The integration | Opens your Telnyx dashboard through Vercel sign-in, for the **Open Telnyx** and **Register for US texting** buttons. Without it, they open the Telnyx integration page in Vercel. |
 | `SEND_FORM_PASSWORD` | You, optional | Turns on **Send to any US number** on the home page |
-| `DAILY_SEND_LIMIT` | You, optional | Texts per day the page may send. Defaults to 25. |
+| `DAILY_SEND_LIMIT` | You, optional | Texts per day the app may send: page sends, password sends and PONG replies together. Defaults to 25. |
 
 Before the identity check passes, only `TELNYX_SERVICE_ACCOUNT_ID`, `TELNYX_TOKEN_URL` and `TELNYX_DASHBOARD_URL` are set. Variables added or changed after a deployment take effect on the next deployment.
 
@@ -110,16 +112,17 @@ Numbers added before the switch to OIDC may still have a `TELNYX_API_KEY` variab
 
 ## Troubleshooting
 
-- **The home page says "Add Telnyx to this project".** The project has no `TELNYX_*` variables. Connect the Telnyx phone number to the project in Vercel, then redeploy.
+- **The home page says "Add Telnyx to this project".** The project has none of `TELNYX_SERVICE_ACCOUNT_ID`, `TELNYX_TOKEN_URL` or `TELNYX_API_KEY`. Connect the Telnyx phone number to the project in Vercel, then redeploy.
 - **The home page says "Verify your identity to get your number".** The identity check hasn't passed yet. Redeploy once the number is assigned.
 - **The page doesn't update when you text.** Check that you're on the production domain: preview deployments don't receive texts. Redeploy if the deployment is older than connecting the number. On Pro with several function regions, the webhook and the page can land in different regions. On Hobby, the Runtime Cache pauses when the team's monthly allowance runs out. Your function logs for `/api/telnyx/inbound` show every text either way.
 - **Texts to this number go to a different project.** Each number sends its texts to one place. Open the number in Telnyx (from the integration in Vercel) to see where they go, and pick another connected project or enter a URL there.
-- **Sending fails with "Telnyx token 403".** This project isn't connected to the number in the environment it's running in (Production, Preview or Development). Connect it in Vercel under the number's **Projects**, then redeploy.
+- **Sending fails with "Telnyx token 403".** This project isn't connected to the number in the environment it's running in (Production, Preview or Development). Connect it in Vercel under the number's **Projects**, then redeploy. The send route answers 403.
+- **Sending fails with "Telnyx token 401".** The Vercel OIDC token is missing or expired. On Vercel, redeploy; locally, run `vercel env pull .env.local` again.
 - **Sending fails with "TELNYX_TOKEN_URL isn't set".** The deployment is older than connecting the number. Redeploy.
 - **Sending fails with "No Vercel OIDC token is available" locally.** Run `vercel env pull .env.local` again: the local OIDC token lasts 12 hours.
-- **The Telnyx API answers 401.** The token expired or was revoked. The app gets a new one and retries once by itself; if it keeps failing, check that the number is still connected to this project in Vercel.
+- **Sending fails with "Telnyx 401".** Telnyx refused the token. The app retries once by itself: with the direct token it falls back to `TELNYX_TOKEN_URL`, and with an exchanged token it gets a new one. If the fallback fails too, you see its error instead (usually "Telnyx token 403"). If it keeps failing, check that the number is still connected to this project in Vercel. The send route answers 401.
 - **The inbound route answers 401.** Either `TELNYX_PUBLIC_KEY` is missing from this deployment, or the request didn't come from Telnyx. Redeploy after you connect the number.
-- **A text to a US mobile phone is "held by the carrier".** This is expected until your campaign is approved. Select **Register for US messaging**.
+- **A text to a US mobile phone is "held by the carrier".** This is expected until your campaign is approved. Select **Register for US texting**, or open Telnyx and go to **US registration**.
 - **Your phone isn't a US number.** You can text the page from any country, but it can only text US numbers back.
 
 ## Local development

@@ -78,6 +78,16 @@ describe("POST /api/session", () => {
     expect(mem.calls.filter((c) => c.op === "set").length).toBe(writes);
   });
 
+  it("limits new sessions per IP address", async () => {
+    const from = (ip: string) =>
+      sessionPost(new Request("https://app.test/api/session", { method: "POST", headers: { "x-real-ip": ip } }));
+    for (let i = 0; i < 20; i++) expect((await from("203.0.113.7")).status).toBe(200);
+    const res = await from("203.0.113.7");
+    expect(res.status).toBe(429);
+    expect(res.headers.get("set-cookie")).toBeNull();
+    expect((await from("198.51.100.1")).status).toBe(200);
+  });
+
   it("answers GET with 405, so link previews never create codes", async () => {
     expect(sessionGet().status).toBe(405);
   });
@@ -192,6 +202,22 @@ describe("inbound duplicates and receipts", () => {
     expect(await store.getStatus("m2")).toMatchObject({ key: "unregistered", stage: 3, code: "40010" });
   });
 
+  it("sends at most 3 PONGs per phone per 10 minutes", async () => {
+    fetchMock.mockImplementation(async () => telnyxReply(200, queued(`pong-${Math.random()}`)));
+    for (let i = 0; i < 4; i++) expect((await hook(received("PING"))).status).toBe(200);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    await hook(received("PING", { from: "+16465550199" }));
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+  });
+
+  it("sends no PONG once the daily cap is reached", async () => {
+    vi.stubEnv("DAILY_SEND_LIMIT", "1");
+    fetchMock.mockImplementation(async () => telnyxReply(200, queued(`pong-${Math.random()}`)));
+    await hook(received("PING"));
+    await hook(received("PING", { from: "+16465550199" }));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
   it("still answers 200 and sends PONG when the cache is down", async () => {
     store.setCacheForTests(memoryCache({ failing: true }).cache);
     fetchMock.mockResolvedValueOnce(telnyxReply(200, queued("pong-1")));
@@ -256,8 +282,9 @@ describe("POST /api/send (paired mode)", () => {
     expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 
-  it("stops at the daily cap", async () => {
-    vi.stubEnv("DAILY_SEND_LIMIT", "1");
+  it("stops at the daily cap, which the PONG reply counts toward", async () => {
+    vi.stubEnv("DAILY_SEND_LIMIT", "2");
+    // Pairing sent one PONG: one text left today.
     const cookie = await paired();
     fetchMock.mockImplementation(async () => telnyxReply(200, queued(`m-${Math.random()}`)));
     expect((await sendAs(cookie, { text: "one" })).status).toBe(200);
@@ -296,6 +323,36 @@ describe("POST /api/send (password mode)", () => {
     const res = await sendAs(null, { to: "+16465550199", text: "hi", password: "hunter2" });
     expect(res.status).toBe(200);
     expect(sentBody()).toMatchObject({ to: "+16465550199" });
+  });
+
+  it("counts toward the daily cap", async () => {
+    vi.stubEnv("SEND_FORM_PASSWORD", "hunter2");
+    vi.stubEnv("DAILY_SEND_LIMIT", "1");
+    fetchMock.mockImplementation(async () => telnyxReply(200, queued(`m-${Math.random()}`, "+16465550199")));
+    expect((await sendAs(null, { to: "+16465550199", text: "one", password: "hunter2" })).status).toBe(200);
+    const res = await sendAs(null, { to: "+16465550199", text: "two", password: "hunter2" });
+    expect(res.status).toBe(429);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("allows 10 wrong passwords per IP address per 10 minutes", async () => {
+    vi.stubEnv("SEND_FORM_PASSWORD", "hunter2");
+    const attempt = (password: string, ip = "203.0.113.7") =>
+      send(
+        new Request("https://app.test/api/send", {
+          method: "POST",
+          body: JSON.stringify({ to: "+16465550199", text: "hi", password }),
+          headers: { "x-real-ip": ip },
+        }),
+      );
+    for (let i = 0; i < 10; i++) expect((await attempt(`guess-${i}`)).status).toBe(401);
+    // Locked out, even with the right password.
+    const res = await attempt("hunter2");
+    expect(res.status).toBe(429);
+    expect(fetchMock).not.toHaveBeenCalled();
+    // Another address is unaffected.
+    fetchMock.mockResolvedValueOnce(telnyxReply(200, queued("m-pw", "+16465550199")));
+    expect((await attempt("hunter2", "198.51.100.1")).status).toBe(200);
   });
 });
 

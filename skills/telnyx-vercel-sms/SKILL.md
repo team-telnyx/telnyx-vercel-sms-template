@@ -13,7 +13,7 @@ Working example app: https://github.com/team-telnyx/telnyx-vercel-sms-template
 ## Know this before you start
 
 - **US only.** US local numbers, and they can only text US numbers. No voice, MMS or toll-free.
-- **Prepaid.** Credit is bought in Vercel, from $10. The number is $1 a month; texts and 10DLC fees come out of the same balance.
+- **Prepaid.** Credit is bought in Vercel, from $10. The number is $1.00 to activate, then $1.10 a month (includes $0.10 for SMS); texts and 10DLC fees come out of the same balance.
 - **A person has to do two things.** Accept the terms and pay for credit in Vercel, then pass a one-time identity check (government photo ID and a selfie). You cannot do either for them. Tell the user when it is their turn and wait.
 - **Texting US mobile phones needs 10DLC registration**, which takes about a week. Until then, sends to ordinary US mobiles fail. Receiving texts and texting other Telnyx numbers work straight away.
 - **One Telnyx account per email address.** Each install creates a new Telnyx account under the Vercel team's email. If that address already has a Telnyx account, the integration retries with a plus-address of the same mailbox (`name+vercel-…@company.com`). Free email providers (Gmail, Outlook, Yahoo, iCloud and others) treat that as the same address, so for them the install stops. Linking an existing Telnyx account isn't supported yet.
@@ -129,8 +129,12 @@ curl -X POST https://api.telnyx.com/v2/messages \
 Without `TELNYX_SERVICE_ACCOUNT_ID` (or if Telnyx answers 401 to that token), exchange at `TELNYX_TOKEN_URL` instead:
 
 ```sh
+# The exchange accepts only tokens for the audience https://vercel.telnyx.com.
+EXCHANGE_OIDC=$(curl -s -X POST https://oidc.vercel.com/~token \
+  -H "Content-Type: application/json" \
+  -d "{\"token\":\"$VERCEL_OIDC_TOKEN\",\"aud\":\"https://vercel.telnyx.com\"}" | jq -r .token)
 TELNYX_TOKEN=$(curl -s -X POST "$TELNYX_TOKEN_URL" \
-  -H "Authorization: Bearer $VERCEL_OIDC_TOKEN" \
+  -H "Authorization: Bearer $EXCHANGE_OIDC" \
   -H 'content-type: application/json' \
   -d "{\"phoneNumber\":\"$TELNYX_PHONE_NUMBER\"}" | jq -r .token)
 
@@ -188,7 +192,7 @@ If the production deployment sits behind Vercel Deployment Protection, Telnyx ca
 
 ## 8. 10DLC registration (to text US mobile phones)
 
-US carriers only deliver texts from registered business numbers. The user registers in the Telnyx dashboard (`vercel integration open telnyx`, then **Messaging**):
+US carriers only deliver texts from registered business numbers. The user registers in the Telnyx dashboard (`vercel integration open telnyx`, then **US registration**):
 
 1. Register the brand: legal company name, EIN, address, website. $4.50 once, usually minutes.
 2. Submit a campaign: use case, sample messages, how people opt in, opt-out and help replies. The monthly fee is shown before submitting.
@@ -202,7 +206,7 @@ You can't register for the user, and code changes don't speed it up. Most reject
 | What you see | Cause | Fix |
 | --- | --- | --- |
 | `TELNYX_*` variables missing in the app | Resource not connected, or the deployment predates them | `vercel integration resource connect <resource-name> --yes`, then `vercel deploy --prod`. Locally, `vercel env pull .env.local` again. |
-| Only `TELNYX_TOKEN_URL` and `TELNYX_DASHBOARD_URL` (and maybe `TELNYX_PUBLIC_KEY`) present | Identity check not passed yet | User completes it via `vercel integration open telnyx`, then redeploy. |
+| Only `TELNYX_SERVICE_ACCOUNT_ID`, `TELNYX_TOKEN_URL` and `TELNYX_DASHBOARD_URL` (and maybe `TELNYX_PUBLIC_KEY`) present | Identity check not passed yet | User completes it via `vercel integration open telnyx`, then redeploy. |
 | Send accepted, then `message.finalized` or the status check shows code **40010** (Not 10DLC registered), **47000**, or **40300** with registration wording | Sending to a US mobile before the 10DLC campaign is approved. Telnyx documents this failure under more than one code, so match the code and the error text | Expected until approval. See 10DLC above. |
 | Send refused with **40300** "Blocked due to STOP message" | The phone texted STOP to the number | Don't retry. The phone opts back in by texting START. |
 | Send refused with **40309** (Invalid destination region) or **40306** (Alpha sender not configured) | Destination is outside the US | Only US numbers can be texted. Validate `to` as `+1` and 10 digits before sending. |
@@ -210,7 +214,7 @@ You can't register for the user, and code changes don't speed it up. Most reject
 | HTTP **401** from `TELNYX_TOKEN_URL` | The Vercel OIDC token is missing or expired | On Vercel, read it per request with `getVercelOidcToken()`. Locally, run `vercel env pull .env.local` again (it lasts 12 hours). |
 | HTTP **403** from the Telnyx API | The token only allows sending and reading messages. Numbers, profiles, billing and other endpoints are refused | Use the API only for `/v2/messages`. Manage everything else in the Telnyx dashboard or in Vercel. |
 | HTTP **401** from the Telnyx API with the direct token (`TELNYX_SERVICE_ACCOUNT_ID`) | Telnyx doesn't accept this project's token: the audience isn't exactly `https://api.telnyx.com/v2/iam/service_accounts/<TELNYX_SERVICE_ACCOUNT_ID>`, the token expired, the project was connected in the last few minutes, or it isn't connected to the number in this environment | Check the audience; connect the number for this environment; meanwhile fall back to `TELNYX_TOKEN_URL` (the template does). |
-| HTTP **401** from the Telnyx API | The short-lived token expired or was revoked, or an old `TELNYX_API_KEY` was revoked | Get a new token from `TELNYX_TOKEN_URL` and retry once. If an old `TELNYX_API_KEY` is still set, redeploy so the project picks up the current variables. |
+| HTTP **401** from the Telnyx API | The short-lived token expired or was revoked, or an old `TELNYX_API_KEY` was revoked | Get a fresh Vercel OIDC token (direct) and retry once; if it still fails, fall back to `TELNYX_TOKEN_URL`. If an old `TELNYX_API_KEY` is still set, redeploy so the project picks up the current variables. |
 | `/api/telnyx/inbound` answers 401 | `TELNYX_PUBLIC_KEY` missing from this deployment, body parsed before verifying, or the request isn't from Telnyx | Redeploy after connecting. Verify against the raw `req.text()` body. |
 | No inbound requests at all | Route not at `app/api/telnyx/inbound`, not deployed to production, production protected, or a custom `webhook_url` points elsewhere | Check `TELNYX_MESSAGING_WEBHOOK_URL` (after `vercel env pull`) and deploy the route to production. |
 | Install stops: "There's already a Telnyx account for …" | The team email (a free email provider, so no plus-address) already has a Telnyx account | A known limitation. Linking an existing Telnyx account isn't supported yet. |
@@ -229,7 +233,7 @@ You can't register for the user, and code changes don't speed it up. Most reject
 - US local numbers only, sending to US numbers only. No voice, MMS, toll-free or short codes.
 - One prepaid balance per installation, shared by all its numbers. Refunds of unused credit go through `support@telnyx.com`.
 - The short-lived Telnyx token can only send and read messages, and lasts about an hour.
-- The inbound webhook is per installation, not per project. It points at the first project connected without a custom `webhook_url`.
+- Each number has its own inbound destination: the first project connected to it with Production, unless you set `webhook_url` or choose another project or URL on the number in the Telnyx dashboard.
 - Deleting the resource releases the number for good. Uninstalling closes the Telnyx account.
 
 Support: open Telnyx from the integration in Vercel, go to **Support**, select **Copy support details** and email `support@telnyx.com`. 10DLC questions: `10dlcquestions@telnyx.com`.
