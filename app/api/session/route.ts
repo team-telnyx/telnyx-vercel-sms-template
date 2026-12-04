@@ -1,8 +1,9 @@
-import { PAIR_TTL_S } from "@/lib/limits";
+import { ipAddress } from "@vercel/functions";
+import { PAIR_TTL_S, SESSIONS_PER_IP, WINDOW_TTL_S, windowKey } from "@/lib/limits";
 import { formatUs, qrPayload, smsHref } from "@/lib/format";
 import { qrSvg } from "@/lib/qr";
 import { readSid, newSid, sidCookie } from "@/lib/session";
-import { getSession, newPairing } from "@/lib/store";
+import { bump, count, getSession, newPairing } from "@/lib/store";
 import { US_E164 } from "@/lib/telnyx";
 
 export const dynamic = "force-dynamic";
@@ -14,7 +15,8 @@ export const dynamic = "force-dynamic";
  * POST, not GET, so link previews and crawlers never create codes (each one
  * is a cache write). The page calls it from the browser once it's visible.
  * A browser that's already paired gets no new code: codes are single use, and
- * only the person looking at this page can see one.
+ * only the person looking at this page can see one. Each IP address can
+ * start a limited number of new sessions per 10 minutes.
  */
 export async function POST(req: Request) {
   const number = process.env.TELNYX_PHONE_NUMBER;
@@ -23,6 +25,11 @@ export async function POST(req: Request) {
   let sid = readSid(req);
   const headers = new Headers(noStore);
   if (!sid) {
+    const perIp = windowKey(`sess:${ipAddress(req) ?? "unknown"}`);
+    if ((await count(perIp)) >= SESSIONS_PER_IP) {
+      return Response.json({ error: "Too many new sessions from your network. Try again in a few minutes." }, { status: 429, headers: noStore });
+    }
+    await bump(perIp, WINDOW_TTL_S);
     sid = newSid();
     headers.set("set-cookie", sidCookie(sid, req));
   }

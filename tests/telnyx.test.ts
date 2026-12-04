@@ -3,7 +3,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { POST as inbound } from "@/app/api/telnyx/inbound/route";
 import { POST as send } from "@/app/api/send/route";
 import {
+  checkSendPassword,
   getMessageStatus,
+  hasTelnyxCredential,
   getTelnyxToken,
   resetTelnyxTokenForTests,
   sendSms,
@@ -118,8 +120,43 @@ describe("POST /api/send", () => {
   it("shows the Telnyx error to the sender", async () => {
     fetchMock.mockResolvedValueOnce(telnyxReply(403, { errors: [{ code: "10039", detail: "Blocked" }] }));
     const res = await call({ to: "+14155550123", text: "hi", password: "hunter2" });
-    expect(res.status).toBe(400);
+    expect(res.status).toBe(403);
     expect(await res.json()).toEqual({ error: "Telnyx 403 (code 10039): Blocked" });
+  });
+
+  it("answers 400 for other Telnyx refusals and 502 for Telnyx outages", async () => {
+    fetchMock.mockResolvedValueOnce(telnyxReply(422, { errors: [{ code: "40310", detail: "Not a valid number" }] }));
+    expect((await call({ to: "+14155550123", text: "hi", password: "hunter2" })).status).toBe(400);
+    fetchMock.mockResolvedValueOnce(telnyxReply(503, { errors: [{ detail: "Unavailable" }] }));
+    expect((await call({ to: "+14155550123", text: "hi", password: "hunter2" })).status).toBe(502);
+  });
+});
+
+describe("checkSendPassword", () => {
+  it("accepts only the exact password, whatever the lengths", () => {
+    expect(checkSendPassword("hunter2", "hunter2")).toBe(true);
+    expect(checkSendPassword("hunter3", "hunter2")).toBe(false);
+    expect(checkSendPassword("hunter22", "hunter2")).toBe(false);
+    expect(checkSendPassword("", "hunter2")).toBe(false);
+    expect(checkSendPassword(42, "hunter2")).toBe(false);
+  });
+
+  it("fails closed without SEND_FORM_PASSWORD", () => {
+    expect(checkSendPassword("", "")).toBe(false);
+    expect(checkSendPassword("x", undefined)).toBe(false);
+  });
+});
+
+describe("hasTelnyxCredential (the home page's Add Telnyx step)", () => {
+  it("is true with any of TELNYX_SERVICE_ACCOUNT_ID, TELNYX_TOKEN_URL or TELNYX_API_KEY", () => {
+    expect(hasTelnyxCredential({ TELNYX_SERVICE_ACCOUNT_ID: "sa-1" })).toBe(true);
+    expect(hasTelnyxCredential({ TELNYX_TOKEN_URL: "https://vercel.telnyx.com/api/token" })).toBe(true);
+    expect(hasTelnyxCredential({ TELNYX_API_KEY: "KEY" })).toBe(true);
+  });
+
+  it("is false with none of them, or only blanks", () => {
+    expect(hasTelnyxCredential({})).toBe(false);
+    expect(hasTelnyxCredential({ TELNYX_SERVICE_ACCOUNT_ID: " ", TELNYX_DASHBOARD_URL: "https://x" })).toBe(false);
   });
 });
 
@@ -418,6 +455,36 @@ describe("getTelnyxToken (direct Vercel OIDC, TELNYX_SERVICE_ACCOUNT_ID)", () =>
     expect(err).toBeInstanceOf(TelnyxError);
     expect(err.status).toBe(401);
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("when the fallback fails too, passes on the fallback's error, not the direct 401", async () => {
+    fetchMock.mockResolvedValueOnce(unauthorized()).mockResolvedValueOnce(
+      telnyxReply(403, {
+        error: { code: "not_connected", message: "This project isn't connected to a Telnyx number in its production environment." },
+      }),
+    );
+    const err = await sendSms("+14155550123", "hi").catch((e) => e);
+    expect(err).toBeInstanceOf(TelnyxError);
+    expect(err.status).toBe(403);
+    expect(err.code).toBe("not_connected");
+    expect(err.message).toBe(
+      "Telnyx token 403 (not_connected): This project isn't connected to a Telnyx number in its production environment.",
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("the send route answers 403 with the fallback's message", async () => {
+    fetchMock
+      .mockResolvedValueOnce(unauthorized())
+      .mockResolvedValueOnce(telnyxReply(403, { error: { code: "not_connected", message: "Not connected." } }));
+    const res = await send(
+      new Request("http://localhost/api/send", {
+        method: "POST",
+        body: JSON.stringify({ to: "+14155550123", text: "hi", password: "hunter2" }),
+      }),
+    );
+    expect(res.status).toBe(403);
+    expect(await res.json()).toEqual({ error: "Telnyx token 403 (not_connected): Not connected." });
   });
 
   it("does not fall back on other errors", async () => {

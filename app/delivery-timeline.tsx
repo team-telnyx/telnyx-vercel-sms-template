@@ -67,7 +67,7 @@ export function DeliveryTimeline({
           <p>{c.key === "unregistered" ? "This number isn't registered for US texting yet." : detail}</p>
           {c.key === "unregistered" ? (
             <a className="btn btn-primary btn-small" href={registerHref}>
-              Register for US messaging
+              Register for US texting
             </a>
           ) : null}
         </div>

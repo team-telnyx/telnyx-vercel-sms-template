@@ -1,4 +1,5 @@
 import { formatUs } from "@/lib/format";
+import { hasTelnyxCredential } from "@/lib/telnyx";
 import { dashboardLink, DOCS_URL, MARKETPLACE_URL, REPO_URL, SUPPORT_URL } from "./links";
 import { LiveDemo } from "./live-demo";
 import { RegisterCta } from "./register-cta";
@@ -17,7 +18,7 @@ export default function Home() {
   const registerHref = dashboardLink("messaging");
 
   let body: React.ReactNode;
-  if (!process.env.TELNYX_TOKEN_URL && !process.env.TELNYX_API_KEY) {
+  if (!hasTelnyxCredential()) {
     body = <SetupCard step="Step 1 of 3" text="Add Telnyx to this project." action={{ label: "Add Telnyx", href: MARKETPLACE_URL }} />;
   } else if (!number) {
     body = (
@@ -52,12 +53,8 @@ export default function Home() {
         formatted={formatUs(number)}
         registerHref={registerHref}
         hasPassword={Boolean(process.env.SEND_FORM_PASSWORD)}
-        middle={
-          <>
-            <TravelDiagram />
-            <RegisterCta href={registerHref} docsHref={DOCS_URL} />
-          </>
-        }
+        middle={<TravelDiagram />}
+        register={<RegisterCta href={registerHref} docsHref={DOCS_URL} />}
       />
     );
   }

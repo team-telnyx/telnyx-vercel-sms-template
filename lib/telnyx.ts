@@ -72,6 +72,11 @@ export function resetTelnyxTokenForTests() {
   directRefusedUntil = 0;
 }
 
+/** True when any variable this file can send with is set: Telnyx has been added to the project. */
+export function hasTelnyxCredential(env: Record<string, string | undefined> = process.env): boolean {
+  return Boolean(env.TELNYX_SERVICE_ACCOUNT_ID?.trim() || env.TELNYX_TOKEN_URL?.trim() || env.TELNYX_API_KEY?.trim());
+}
+
 function sources(): Source[] {
   const list: Source[] = [];
   if (process.env.TELNYX_SERVICE_ACCOUNT_ID?.trim() && directRefusedUntil <= Date.now()) list.push("direct");
@@ -183,11 +188,9 @@ async function withTelnyxToken<T>(call: (token: string) => Promise<T>): Promise<
     } catch (err) {
       if (!isUnauthorized(err) || !rest.length) throw err;
       directRefusedUntil = Date.now() + DIRECT_RETRY_MS;
-      try {
-        ({ source, token } = await firstToken(rest));
-      } catch {
-        throw err;
-      }
+      // If the fallback fails too, its error is the one to show: the exchange
+      // says why (for example 403 not_connected), the direct 401 doesn't.
+      ({ source, token } = await firstToken(rest));
     }
   }
   try {
@@ -280,8 +283,8 @@ export async function verifyTelnyxWebhook<T = unknown>(rawBody: string, headers:
  */
 export function checkSendPassword(given: unknown, expected = process.env.SEND_FORM_PASSWORD): boolean {
   if (!expected || typeof given !== "string") return false;
-  const a = Buffer.from(given, "utf8");
-  const b = Buffer.from(expected, "utf8");
-  // Only the length can leak here, never the content.
-  return a.length === b.length && crypto.timingSafeEqual(a, b);
+  // Compare fixed-length scrypt keys (32 bytes), so not even the length leaks.
+  // A low cost is enough here: nothing is stored, and attempts are rate-limited.
+  const key = (s: string) => crypto.scryptSync(s, "telnyx-send-form", 32, { N: 1024 });
+  return crypto.timingSafeEqual(key(given), key(expected));
 }

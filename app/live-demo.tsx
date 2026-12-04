@@ -17,12 +17,19 @@ const SLOW_AFTER_MS = 2 * 60_000;
 const STOP_AFTER_MS = 15 * 60_000;
 const MAX_BACKOFF_MS = 30_000;
 
+/** True when a text this app sent was refused because the number isn't registered for US texting. */
+function needsRegistration(items: PublicItem[]): boolean {
+  return items.some((i) => i.dir === "out" && i.status?.key === "unregistered");
+}
+
 export function LiveDemo(props: {
   number: string;
   formatted: string;
   registerHref: string;
   hasPassword: boolean;
   middle: React.ReactNode;
+  /** Why US texts stop at the carrier: shown only once a text was held for registration. */
+  register: React.ReactNode;
 }) {
   const [session, setSession] = useState<SessionInfo | null>(null);
   const [items, setItems] = useState<PublicItem[]>([]);
@@ -155,6 +162,7 @@ export function LiveDemo(props: {
       <Hero number={props.number} formatted={props.formatted} session={session} />
       <MessagesPanel items={items} poll={poll} onResume={resume} now={now} toast={toast} unavailable={unavailable} />
       {props.middle}
+      {needsRegistration(items) ? props.register : null}
       <SendPanel
         paired={session?.paired ?? null}
         items={items}
