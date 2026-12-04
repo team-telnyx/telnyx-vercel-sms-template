@@ -4,18 +4,24 @@ App Router route handlers, Node.js runtime (the default). Both versions read the
 
 ## Get a Telnyx token: `lib/telnyx-token.ts`
 
-No Telnyx API key is stored in the project. Exchange the deployment's Vercel OIDC token at `TELNYX_TOKEN_URL` for a short-lived Telnyx token (about an hour), and reuse it until 5 minutes before it expires. `npm install @vercel/oidc`
+No Telnyx API key is stored in the project. With `TELNYX_SERVICE_ACCOUNT_ID` set, the deployment's own Vercel OIDC token, addressed to the number's Telnyx service account, is the bearer token: Telnyx accepts it from projects connected to the number. Otherwise exchange the Vercel OIDC token at `TELNYX_TOKEN_URL` for a short-lived Telnyx token (about an hour), and reuse it until 5 minutes before it expires. `npm install @vercel/oidc`
 
 ```ts
 // lib/telnyx-token.ts
 import { getVercelOidcToken } from "@vercel/oidc";
 
-// A Vercel OIDC token addressed to Telnyx only.
+// For TELNYX_TOKEN_URL: a Vercel OIDC token addressed to that exchange only.
 const AUDIENCE = "https://vercel.telnyx.com";
 
 let cached: { token: string; expiresAt: number } | null = null;
 
 export async function getTelnyxToken(): Promise<string> {
+  // Direct: Telnyx accepts this token as the number's service account.
+  // @vercel/oidc caches it and renews it before it expires.
+  const sa = process.env.TELNYX_SERVICE_ACCOUNT_ID;
+  if (sa) {
+    return getVercelOidcToken({ audience: `https://api.telnyx.com/v2/iam/service_accounts/${sa}` });
+  }
   // Numbers added before the switch to OIDC may still have a key.
   if (process.env.TELNYX_API_KEY) return process.env.TELNYX_API_KEY;
   if (cached && cached.expiresAt - 5 * 60_000 > Date.now()) return cached.token;
@@ -37,7 +43,7 @@ export async function getTelnyxToken(): Promise<string> {
 }
 ```
 
-If the Telnyx API answers 401, the token was revoked early (a rotation in Vercel): set `cached = null`, get a new token and retry once. The template's `lib/telnyx.ts` does this.
+If the Telnyx API answers 401 to the direct token, Telnyx doesn't accept this project yet (connected in the last few minutes, or not for this environment): send once more with the `TELNYX_TOKEN_URL` token. If it answers 401 to an exchanged token, the token was revoked early (a rotation in Vercel): set `cached = null`, get a new token and retry once. The template's `lib/telnyx.ts` does both.
 
 ## Send: `app/api/send/route.ts`
 

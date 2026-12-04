@@ -61,7 +61,10 @@ To add Telnyx to an existing project, add it from the Marketplace and connect th
 
 ## How sending is protected
 
-**No API key is stored in your project.** Each time it needs to call Telnyx, `lib/telnyx.ts` takes the deployment's Vercel OIDC token, addressed to Telnyx only (`getVercelOidcToken({ audience: "https://vercel.telnyx.com" })` from `@vercel/oidc`), and exchanges it at `TELNYX_TOKEN_URL` for a short-lived Telnyx token. The token lasts about an hour, can only send and read messages, and only works for a project connected to the number in that environment. The app keeps it in memory and gets a new one 5 minutes before it expires. Your Vercel OIDC token is only sent to `TELNYX_TOKEN_URL`, never to the Telnyx API.
+**No API key is stored in your project.** Each time it needs to call Telnyx, `lib/telnyx.ts` uses the deployment's Vercel OIDC token (`getVercelOidcToken()` from `@vercel/oidc`):
+
+- **Directly**, when `TELNYX_SERVICE_ACCOUNT_ID` is set: the token is addressed to your number's Telnyx service account (`audience: "https://api.telnyx.com/v2/iam/service_accounts/<TELNYX_SERVICE_ACCOUNT_ID>"`) and sent to the Telnyx API as is. Telnyx accepts it only from a project connected to the number, in an environment it's connected for, and only to send and read messages.
+- **Exchanged** otherwise, or if Telnyx refuses the direct token (for example right after you connect a project): a token addressed to `https://vercel.telnyx.com` is exchanged at `TELNYX_TOKEN_URL` for a short-lived Telnyx token. It lasts about an hour, can only send and read messages, and only works for a project connected to the number in that environment. The app keeps it in memory and gets a new one 5 minutes before it expires. That exchange token is only sent to `TELNYX_TOKEN_URL`, never to the Telnyx API.
 
 The send form has no password, and it's still safe on a public URL:
 
@@ -84,7 +87,8 @@ Everything that touches the cache is in `lib/store.ts`. Swap it for a database, 
 
 | Variable | Set by | Used for |
 | --- | --- | --- |
-| `TELNYX_TOKEN_URL` | The integration, as soon as you add the number | Where the app exchanges its Vercel OIDC token for a short-lived Telnyx token. It isn't a secret. |
+| `TELNYX_SERVICE_ACCOUNT_ID` | The integration, as soon as you add the number | Your number's Telnyx service account. The app puts it in the audience of its Vercel OIDC token and sends straight to Telnyx. It isn't a secret. |
+| `TELNYX_TOKEN_URL` | The integration, as soon as you add the number | Where the app exchanges its Vercel OIDC token for a short-lived Telnyx token: the fallback. It isn't a secret. |
 | `TELNYX_PHONE_NUMBER` | The integration, after the identity check | The number you send from, in E.164 format |
 | `TELNYX_MESSAGING_PROFILE_ID` | The integration, after the identity check | Optional. You don't need it to send: Telnyx picks the profile from the `from` number. |
 | `TELNYX_MESSAGING_WEBHOOK_URL` | The integration, after the identity check, once the number is connected to a project with Production or you set an inbound webhook URL on it | Where this number's incoming texts and delivery receipts go. When you connect a project with Production, it's that project's `/api/telnyx/inbound` route. If more than one production project uses the number, texts go to one of them, and you choose which in Telnyx. |
@@ -93,9 +97,9 @@ Everything that touches the cache is in `lib/store.ts`. Swap it for a database, 
 | `SEND_FORM_PASSWORD` | You, optional | Turns on **Send to any US number** on the home page |
 | `DAILY_SEND_LIMIT` | You, optional | Texts per day the page may send. Defaults to 25. |
 
-Before the identity check passes, only `TELNYX_TOKEN_URL` and `TELNYX_DASHBOARD_URL` are set. Variables added or changed after a deployment take effect on the next deployment.
+Before the identity check passes, only `TELNYX_SERVICE_ACCOUNT_ID`, `TELNYX_TOKEN_URL` and `TELNYX_DASHBOARD_URL` are set. Variables added or changed after a deployment take effect on the next deployment.
 
-Numbers added before the switch to OIDC may still have a `TELNYX_API_KEY` variable. While it's set, the app uses it instead of `TELNYX_TOKEN_URL`. Vercel removes it once the number is moved to OIDC.
+Numbers added before the switch to OIDC may still have a `TELNYX_API_KEY` variable. While it's set, the app uses it instead of `TELNYX_TOKEN_URL` (and after the direct token, when `TELNYX_SERVICE_ACCOUNT_ID` is set). Vercel removes it once the number is moved to OIDC.
 
 ## Routes
 
