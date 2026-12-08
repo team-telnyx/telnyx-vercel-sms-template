@@ -43,9 +43,10 @@ export async function POST(req: Request) {
 
   let to: string;
   if (body && "password" in body) {
-    const checked = await passwordMode(req, body);
-    if (checked instanceof Response) return checked;
-    to = checked;
+    const refused = await refuseWrongPassword(req, body.password);
+    if (refused) return refused;
+    to = typeof body.to === "string" ? body.to.replace(/[\s().-]/g, "") : "";
+    if (!to) return refuse(400, "Enter a phone number.");
   } else {
     const sid = readSid(req);
     const session = sid ? await getSession(sid) : null;
@@ -93,8 +94,8 @@ export async function POST(req: Request) {
   }
 }
 
-/** Returns the number to call, or the refusal. */
-async function passwordMode(req: Request, body: { to?: unknown; password?: unknown }): Promise<string | Response> {
+/** Password mode's gate: a refusal, or null when the password is right. */
+async function refuseWrongPassword(req: Request, given: unknown): Promise<Response | null> {
   if (!process.env.CALL_FORM_PASSWORD) {
     return refuse(403, "Calling any number is off. Set CALL_FORM_PASSWORD in your Vercel project settings and redeploy.");
   }
@@ -102,13 +103,11 @@ async function passwordMode(req: Request, body: { to?: unknown; password?: unkno
   if ((await count(attempts)) >= PASSWORD_ATTEMPTS) {
     return refuse(429, "Too many password attempts. Try again in 10 minutes.");
   }
-  if (!checkSendPassword(body.password, process.env.CALL_FORM_PASSWORD)) {
+  if (!checkSendPassword(given, process.env.CALL_FORM_PASSWORD)) {
     await bump(attempts, WINDOW_TTL_S);
     return refuse(401, "The password is incorrect.");
   }
-  const to = typeof body.to === "string" ? body.to.replace(/[\s().-]/g, "") : "";
-  if (!to) return refuse(400, "Enter a phone number.");
-  return to;
+  return null;
 }
 
 const refuse = (status: number, error: string) => Response.json({ error }, { status });
