@@ -1,13 +1,15 @@
 /**
  * Telnyx helpers for this template, built on the official `telnyx` SDK:
- * send an SMS, and verify the Ed25519 signature Telnyx puts on every webhook.
+ * send an SMS, control calls, and verify the Ed25519 signature Telnyx puts on
+ * every webhook.
  *
  * No long-lived API key is stored in the project. With
  * TELNYX_SERVICE_ACCOUNT_ID set, the deployment's own Vercel OIDC token,
  * addressed to the number's Telnyx service account, is the bearer token:
  * Telnyx accepts it from the projects connected to the number. Otherwise it
  * is exchanged at TELNYX_TOKEN_URL for a short-lived Telnyx token (about an
- * hour). Either way the token can only send and read messages.
+ * hour). Either way the token can only send and read messages and control
+ * calls on this account.
  */
 import crypto from "node:crypto";
 import { getVercelOidcToken } from "@vercel/oidc";
@@ -240,6 +242,57 @@ export async function getMessageStatus(id: string) {
   }
 }
 
+/**
+ * Run a Call Control command (answer, gather_using_ai, speak, hangup...)
+ * with the same short-lived token as texts: no API key. Await it: Vercel
+ * stops the function once the response is sent, so a command that isn't
+ * awaited may never reach Telnyx.
+ *
+ *   await callControl((t) => t.calls.actions.answer(callControlId, {}));
+ */
+export async function callControl<T>(run: (telnyx: Telnyx) => Promise<T>): Promise<T> {
+  try {
+    return await withTelnyxToken((key) => run(telnyxClient(key)));
+  } catch (err) {
+    throw toTelnyxError(err);
+  }
+}
+
+/**
+ * Place a call from your number with `POST /v2/calls`. Its events go to the
+ * Call Control app's webhook (TELNYX_VOICE_WEBHOOK_URL, the
+ * /api/telnyx/voice route).
+ */
+export async function dial(to: string, opts: { clientState: string; timeLimitSecs: number }) {
+  const connectionId = process.env.TELNYX_CONNECTION_ID?.trim();
+  if (!connectionId) {
+    throw new TelnyxError(
+      "TELNYX_CONNECTION_ID isn't set, so this project can't place calls. Connect your Telnyx number to this project in Vercel and redeploy.",
+      500,
+    );
+  }
+  const from = process.env.TELNYX_PHONE_NUMBER;
+  if (!from) {
+    throw new TelnyxError(
+      "TELNYX_PHONE_NUMBER isn't set. Connect your Telnyx phone number to this project in Vercel and redeploy.",
+      500,
+    );
+  }
+  const res = await callControl((t) =>
+    t.calls.dial({
+      connection_id: connectionId,
+      from,
+      to,
+      client_state: opts.clientState,
+      // Stop ringing after 30 seconds, and end the call after the time limit.
+      timeout_secs: 30,
+      time_limit_secs: opts.timeLimitSecs,
+    }),
+  );
+  if (!res.data?.call_control_id) throw new TelnyxError("Telnyx 200: the response had no call data", 502);
+  return res.data;
+}
+
 function toTelnyxError(err: unknown): unknown {
   if (err instanceof APIError && err.status) {
     // The SDK keeps the response body on err.error: { errors: [{ code, title, detail }] }.
@@ -277,8 +330,9 @@ export async function verifyTelnyxWebhook<T = unknown>(rawBody: string, headers:
 }
 
 /**
- * Constant-time check of the password that protects the send form.
- * Fails closed when SEND_FORM_PASSWORD is not set, so a fresh deployment is
+ * Constant-time check of the password that protects the send form (and,
+ * with CALL_FORM_PASSWORD as `expected`, the call form).
+ * Fails closed when the password is not set, so a fresh deployment is
  * never an open relay that anyone can use to spend your prepaid balance.
  */
 export function checkSendPassword(given: unknown, expected = process.env.SEND_FORM_PASSWORD): boolean {

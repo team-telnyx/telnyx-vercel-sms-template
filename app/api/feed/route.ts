@@ -57,7 +57,9 @@ export async function GET(req: Request) {
   if (!feed) return json({ ver: null, paired });
 
   const now = Date.now();
-  const pending = (i: FeedItem) => i.dir === "out" && now - i.at < PENDING_WINDOW_MS;
+  // Calls have no delivery receipts: only texts this app sent wait for a status.
+  const isText = (i: FeedItem) => i.dir === "out" && i.kind !== "call";
+  const pending = (i: FeedItem) => isText(i) && now - i.at < PENDING_WINDOW_MS;
   const statuses = new Map<string, StoredStatus | null>();
   await Promise.all(
     feed.items.filter(pending).map(async (i) => statuses.set(i.id, await getStatus(i.id))),
@@ -68,7 +70,7 @@ export async function GET(req: Request) {
   if (since === ver && !stillPending) return json({ ver, unchanged: true, paired });
   await Promise.all(
     feed.items
-      .filter((i) => i.dir === "out" && !statuses.has(i.id))
+      .filter((i) => isText(i) && !statuses.has(i.id))
       .map(async (i) => statuses.set(i.id, await getStatus(i.id))),
   );
 
@@ -92,13 +94,15 @@ export async function GET(req: Request) {
   }
 
   const mine = session ? numberHash(session.number) : null;
-  const items: PublicItem[] = feed.items.map(({ nh, text, ...rest }) => {
+  const items: PublicItem[] = feed.items.map(({ nh, text, call, ...rest }) => {
     const own = mine !== null && nh === mine;
-    const s = rest.dir === "out" ? statuses.get(rest.id) : undefined;
+    const s = rest.dir === "out" && !call ? statuses.get(rest.id) : undefined;
     return {
       ...rest,
       mine: own,
       ...(own ? { text } : {}),
+      // Everyone sees that a call is happening; only the paired phone's browser sees what was said.
+      ...(call ? { call: own ? call : { status: call.status } } : {}),
       ...(s ? { status: { key: s.key, stage: s.stage, code: s.code, title: s.title } } : {}),
     };
   });

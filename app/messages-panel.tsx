@@ -23,8 +23,10 @@ export function MessagesPanel(props: {
   unavailable: boolean;
 }) {
   const listRef = useRef<HTMLOListElement>(null);
-  const chronological = [...props.items].reverse();
-  const newest = props.items[0]?.id;
+  // Calls have their own panel.
+  const texts = props.items.filter((i) => i.kind !== "call");
+  const chronological = [...texts].reverse();
+  const newest = texts[0]?.id;
 
   useEffect(() => {
     const el = listRef.current;

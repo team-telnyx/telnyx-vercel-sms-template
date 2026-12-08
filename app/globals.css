@@ -997,3 +997,34 @@ input:focus-visible {
     scroll-behavior: auto !important;
   }
 }
+
+/* Calls (only when TELNYX_CONNECTION_ID is set) */
+.call-card {
+  display: grid;
+  gap: 10px;
+  margin: 8px 0 16px;
+}
+
+.call-card .thread {
+  max-height: 240px;
+}
+
+.call-result {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 4px 12px;
+  margin: 0;
+  font-size: 14px;
+}
+
+.call-result dt {
+  color: var(--muted);
+}
+
+.call-result dd {
+  margin: 0;
+}
+
+.call-me {
+  margin-top: 8px;
+}

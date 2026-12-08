@@ -20,9 +20,20 @@ import { getCache, type RuntimeCache } from "@vercel/functions";
 import type { Classified } from "./status";
 import { shouldReplace } from "./status";
 import { DAY_S, FEED_MAX, MAX_TEXT, OPT_OUT_TTL_S, PAIR_TTL_S } from "./limits";
-import { newCode } from "./pairing";
+import { newCallCode, newCode } from "./pairing";
+import type { CallResult } from "./voice";
 
-export type FeedKind = "pong" | "stop" | "start" | "help" | "nonus";
+export type FeedKind = "pong" | "stop" | "start" | "help" | "nonus" | "call";
+
+/** Where a call is, for the page's call card. */
+export type CallStatus = "ringing" | "listening" | "summary" | "ended" | "missed";
+
+/** A call in the feed (kind "call"). `result` and `transcript` are only shown to the paired phone's browser. */
+export type CallInfo = {
+  status: CallStatus;
+  result?: CallResult;
+  transcript?: { role: "assistant" | "user"; text: string }[];
+};
 
 export type FeedItem = {
   /** Telnyx message id for texts this app sent, the webhook event id for texts it received. */
@@ -34,6 +45,7 @@ export type FeedItem = {
   text: string;
   at: number;
   kind?: FeedKind;
+  call?: CallInfo;
 };
 
 export type Feed = { ver: number; items: FeedItem[] };
@@ -162,6 +174,31 @@ export async function claimPairing(code: string): Promise<string | null> {
   return sid;
 }
 
+/**
+ * A numeric code for the same browser, for callers. The caller keys it in
+ * (or says it) during the call, and the phone they call from is linked.
+ */
+export async function newCallPairing(sid: string): Promise<{ code: string; expiresAt: number }> {
+  const existing = await get<{ code: string; expiresAt: number }>(`vcode:${sid}`);
+  if (existing && existing.expiresAt > Date.now() + 30_000) return existing;
+  let code = newCallCode();
+  // 10,000 codes: skip one that another browser holds right now.
+  for (let i = 0; i < 5 && (await get(`vpair:${code}`)) !== null; i++) code = newCallCode();
+  const expiresAt = Date.now() + PAIR_TTL_S * 1000;
+  await set(`vpair:${code}`, sid, PAIR_TTL_S);
+  await set(`vcode:${sid}`, { code, expiresAt }, PAIR_TTL_S);
+  return { code, expiresAt };
+}
+
+/** Single use, like claimPairing. */
+export async function claimCallPairing(code: string): Promise<string | null> {
+  const sid = await get<string>(`vpair:${code}`);
+  if (!sid) return null;
+  await del(`vpair:${code}`);
+  await del(`vcode:${sid}`);
+  return sid;
+}
+
 export const getSession = (sid: string) => get<Session>(`sess:${sid}`);
 
 export async function setSession(sid: string, number: string, shown: string): Promise<void> {
@@ -190,4 +227,46 @@ export async function bump(key: string, ttl: number): Promise<number> {
   const next = (await count(key)) + 1;
   await set(key, next, ttl);
   return next;
+}
+
+// Calls -------------------------------------------------------------------
+
+/** A call's feed item, kept per call so each webhook can update it. */
+export const getCall = (callControlId: string) => get<FeedItem>(`call:${callControlId}`);
+
+const isOver = (s?: CallStatus) => s === "ended" || s === "missed";
+
+/**
+ * Create or update a call's feed item and push it to the feed. `base` is used
+ * when the call isn't known yet (its first event). An ended call stays ended,
+ * whatever arrives late.
+ */
+export async function updateCall(
+  callControlId: string,
+  patch: Partial<CallInfo>,
+  base?: Omit<FeedItem, "call" | "kind">,
+): Promise<FeedItem | null> {
+  const prev = await getCall(callControlId);
+  const start: FeedItem | null = prev ?? (base ? { ...base, kind: "call", call: { status: "ringing" } } : null);
+  if (!start) return null;
+  const was = start.call?.status ?? "ringing";
+  const status = isOver(was) ? was : (patch.status ?? was);
+  const next: FeedItem = { ...start, kind: "call", call: { ...start.call, ...patch, status } };
+  await set(`call:${callControlId}`, next, DAY_S);
+  await pushFeed([next]);
+  return next;
+}
+
+/**
+ * Collect the digits a caller keys in. Returns the last 4 once 4 are in, then
+ * starts over.
+ */
+export async function addDigit(callControlId: string, digit: string): Promise<string | null> {
+  const buf = `${(await get<string>(`dtmf:${callControlId}`)) ?? ""}${digit}`;
+  if (buf.length >= 4) {
+    await del(`dtmf:${callControlId}`);
+    return buf.slice(-4);
+  }
+  await set(`dtmf:${callControlId}`, buf, 600);
+  return null;
 }
