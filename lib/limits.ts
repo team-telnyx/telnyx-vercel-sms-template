@@ -32,8 +32,12 @@ export function dailyCalls(): number {
 /** The longest call this app places, in seconds. Telnyx hangs up after it. */
 export const CALL_TIME_LIMIT_S = 300;
 
-/** Wrong call codes a caller may key or say before the call stops trying to pair. */
-export const CALL_CODE_ATTEMPTS = 3;
+/**
+ * Different wrong codes a call may key or say before it stops trying to pair.
+ * Each keyed digit can offer a few 4-digit runs (see addDigit), so this is a
+ * little above 3; the per-phone call limit still caps guessing.
+ */
+export const CALL_CODE_ATTEMPTS = 5;
 
 /** Password attempts per IP address in the same window. */
 export const PASSWORD_ATTEMPTS = 10;

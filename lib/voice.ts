@@ -106,6 +106,26 @@ export const GATHER_PARAMETERS = {
 /** The 4-digit code a caller keys in or says to link their phone to the page. */
 export const CALL_CODE = /^\d{4}$/;
 
+/** A whole user turn that is just 4 digits, with optional spaces, dashes or a final full stop. */
+const CODE_TURN = /^\d(?:[\s-]*\d){3}[.!]?$/;
+
+/**
+ * Codes the caller keyed or said, from the AI's transcript, newest first.
+ * Telnyx's AI hears keyed digits too and records them as one user message
+ * ("9063"), so this pairs even when separate digit webhooks race.
+ */
+export function codesFromTranscript(history: { role?: string; content?: string }[] | undefined): string[] {
+  const codes: string[] = [];
+  for (const m of [...(history ?? [])].reverse()) {
+    if (m.role !== "user" || typeof m.content !== "string") continue;
+    const t = m.content.trim();
+    if (!CODE_TURN.test(t)) continue;
+    const code = t.replace(/\D/g, "");
+    if (!codes.includes(code)) codes.push(code);
+  }
+  return codes;
+}
+
 /** What the AI gathered, cleaned up for the page. */
 export type CallResult = { name?: string; reason?: string };
 
