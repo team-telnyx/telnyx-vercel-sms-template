@@ -2,6 +2,8 @@
 
 A small Next.js app for a Telnyx phone number bought through the [Vercel Marketplace](https://vercel.com/marketplace/telnyx). Deploy it, verify your identity, and text your number: the message shows up on the home page in a second, and you can text your phone back from the page. It receives texts and delivery receipts on a signed webhook and replies **PONG** to **PING**.
 
+When your number has calling (`TELNYX_CONNECTION_ID` is set), the page leads with a call instead: call your number, Telnyx AI answers, and the call and its transcript show up on the page. **Call me back** rings your phone. Calls work as soon as the number exists, while texts to US mobiles wait for registration. See [Calls](#calls).
+
 [![Deploy with Vercel](https://vercel.com/button)](https://vercel.com/new/clone?repository-url=https%3A%2F%2Fgithub.com%2Fteam-telnyx%2Ftelnyx-vercel-sms-template&project-name=telnyx-vercel-sms-template&repository-name=telnyx-vercel-sms-template&products=%5B%7B%22type%22%3A%22integration%22%2C%22integrationSlug%22%3A%22telnyx%22%2C%22productSlug%22%3A%22phone-number%22%2C%22protocol%22%3A%22other%22%7D%5D)
 
 The button clones this repo and adds the Telnyx *SMS Phone Number (US)* product to the new project. There's nothing else to fill in.
@@ -59,7 +61,7 @@ The agent can't accept the terms, pay or do the identity check for you. It will 
 
 Until your US messaging campaign is approved, texts to US mobile phones are held by the carrier. The page shows them that way, with a **Register for US texting** button that opens **US registration** in Telnyx.
 
-To add Telnyx to an existing project, add it from the Marketplace and connect the phone number to your project. Then copy `app/api/telnyx/inbound/route.ts` and `lib/telnyx.ts` into your app.
+To add Telnyx to an existing project, add it from the Marketplace and connect the phone number to your project. Then copy `app/api/telnyx/inbound/route.ts` and `lib/telnyx.ts` into your app (and, for calls, `app/api/telnyx/voice/route.ts` and `lib/voice.ts`).
 
 ## How sending is protected
 
@@ -76,6 +78,61 @@ The send form has no password, and it's still safe on a public URL:
 - **Message text stays private.** Anyone with the link sees that a text arrived, with the number masked to its last 4 digits. Only the browser linked to a phone sees that phone's messages.
 
 To text any US number from the page, set `SEND_FORM_PASSWORD` on the project and redeploy. A **Send to any US number** section appears that asks for it. Use a long random password (for example `openssl rand -base64 24`): anyone who knows it can text any US number from your balance. These sends count toward the daily limit, and each IP address gets 10 password attempts per 10 minutes.
+
+## Calls
+
+Only when `TELNYX_CONNECTION_ID` is set: the Call Control app that answers and places your number's calls. Without it, the page, the routes and the feed are exactly the SMS-only ones, and `/api/telnyx/voice` answers 200 and does nothing. Calls use the same Vercel OIDC token as texts (see [How sending is protected](#how-sending-is-protected)): no API key, and no new secret.
+
+### Call your number
+
+`app/api/telnyx/voice/route.ts` handles the call. Each step is one signed webhook and one awaited Telnyx command:
+
+1. `call.initiated`: the route answers the call.
+2. `call.answered`: it starts `gather_using_ai`. Telnyx's own AI says "Hi, this is your Vercel app. What can I help with?", talks with the caller and collects the fields in `GATHER_PARAMETERS` in `lib/voice.ts` (a name and a reason). Telnyx runs the conversation; your function only handles short webhooks.
+3. `call.ai_gather.ended`: it speaks a one-line summary.
+4. `call.speak.ended`: it hangs up.
+
+The page shows the call as it happens: ringing, talking, wrapping up, ended. Anyone with the link sees that a call happened, with the number masked to its last 4 digits. The transcript and what the AI gathered only show in the browser linked to the caller's phone. To link it, key in the 4-digit code the page shows (or say it) during the call, or text the page's `PING` code. Nothing is recorded.
+
+The route verifies the signature like the inbound route, skips events it has already seen by `data.id`, and passes the event id as `command_id`, so Telnyx ignores a repeated command. It awaits every command before it returns, because Vercel stops the function once the response is sent. Where the call is in the flow travels with the call in `client_state`.
+
+To change what the AI asks, edit `GREETING` and `GATHER_PARAMETERS` in `lib/voice.ts`. To use your own [Telnyx AI Assistant](https://developers.telnyx.com/docs/inference/ai-assistants/no-code-voice-assistant) instead, call `t.calls.actions.startAIAssistant(...)` on `call.answered`.
+
+### Call me back
+
+`app/api/call/route.ts` places a call with `POST /v2/calls` from `TELNYX_CONNECTION_ID`. When it's answered, the same AI conversation runs. Like sending, it's safe on a public URL:
+
+- **It only calls a phone that called or texted first.** The number comes from the browser's session (the phone that keyed in, said or texted this page's code), never from the request.
+- **Never 911, 933 or other N11 numbers** (211 to 911). The route refuses them, and any number with an N11 area code or exchange.
+- **US and Canada only.** It refuses +1 numbers in the Caribbean and other non-US, non-Canadian areas, which are billed as international calls.
+- **Limits.** 3 calls per phone per 10 minutes, 10 calls per day per deployment (`DAILY_CALL_LIMIT` changes it), counted separately from texts. Each call ends after 5 minutes. A phone that calls your number more than 3 times in 10 minutes gets a busy signal before the call is answered, so it costs nothing. They're in `lib/limits.ts`.
+
+To call any US or Canadian number from the page, set `CALL_FORM_PASSWORD` and redeploy. A **Call any US or Canadian number** section appears that asks for it. It's separate from `SEND_FORM_PASSWORD`. Each IP address gets 10 password attempts per 10 minutes.
+
+Placing a call from your own code:
+
+```ts
+import { callControl, dial } from "@/lib/telnyx";
+import { encodeState } from "@/lib/voice";
+
+// Its events go to /api/telnyx/voice, which runs the AI flow on call.answered.
+const call = await dial("+14155550123", {
+  clientState: encodeState({ dir: "out", step: "answering" }),
+  timeLimitSecs: 300,
+});
+
+// Any other Call Control command, with the same short-lived token:
+await callControl((t) =>
+  t.calls.actions.speak(call.call_control_id, { payload: "Your code is 1 2 3 4.", voice: "AWS.Polly.Joanna-Neural" }),
+);
+```
+
+### Things to know
+
+- **911.** This demo never dials 911, 933 or other N11 numbers. Your number has no emergency (E911) address by default, which is standard Telnyx behaviour, so don't rely on it for emergency calls. Telnyx can't block 911 on a number, and it charges a fee for a 911 call from a number without a registered address. See Telnyx's [emergency calling policy](https://support.telnyx.com/en/articles/8712528-dialing-emergency-services).
+- **Consent.** US law (the TCPA) needs a person's prior consent for calls with an artificial or prerecorded voice, and an AI voice counts. Only call people who asked you to, like the phone that asked for **Call me back**. If you add recording (`record_start`), some US states need every party's consent: tell callers first.
+- **Long calls and streaming.** Telnyx runs the AI conversation, so your functions only answer short webhooks (`maxDuration` is 30 seconds). If you stream call audio to your own WebSocket instead, Vercel closes it at the function's maximum duration (300 seconds on Hobby, 800 on Pro), and the call's audio stops. Use the Telnyx AI or keep streaming for short calls.
+- **The token reaches the whole account.** Like texts, the short-lived token can list and control any call on your Telnyx account, but not numbers, billing or account settings.
 
 ## Where messages are kept
 
@@ -96,8 +153,12 @@ Everything that touches the cache is in `lib/store.ts`. Swap it for a database, 
 | `TELNYX_MESSAGING_WEBHOOK_URL` | The integration, after the identity check, once the number is connected to a project with Production or you set an inbound webhook URL on it | Where this number's incoming texts and delivery receipts go. When you connect a project with Production, it's that project's `/api/telnyx/inbound` route. If more than one production project uses the number, texts go to one of them, and you choose which in Telnyx. |
 | `TELNYX_PUBLIC_KEY` | The integration, after the identity check (it can take up to an hour after the number arrives) | The Ed25519 key that verifies webhook signatures |
 | `TELNYX_DASHBOARD_URL` | The integration | Opens your Telnyx dashboard through Vercel sign-in, for the **Open Telnyx** and **Register for US texting** buttons. Without it, they open the Telnyx integration page in Vercel. |
+| `TELNYX_CONNECTION_ID` | The integration, when the number has calling | The number's Call Control app: it answers your calls and places **Call me back** calls (`connection_id` in `POST /v2/calls`). Without it, the page and routes are SMS only. It isn't a secret. |
+| `TELNYX_VOICE_WEBHOOK_URL` | The integration, when the number has calling | Where call events go: the `/api/telnyx/voice` route of the connected production project. For information, like `TELNYX_MESSAGING_WEBHOOK_URL`. |
 | `SEND_FORM_PASSWORD` | You, optional | Turns on **Send to any US number** on the home page |
 | `DAILY_SEND_LIMIT` | You, optional | Texts per day the app may send: page sends, password sends and PONG replies together. Defaults to 25. |
+| `CALL_FORM_PASSWORD` | You, optional | Turns on **Call any US or Canadian number** on the home page |
+| `DAILY_CALL_LIMIT` | You, optional | Calls per day the app may place: **Call me back** and password calls together. Defaults to 10. |
 
 Before the identity check passes, only `TELNYX_SERVICE_ACCOUNT_ID`, `TELNYX_TOKEN_URL` and `TELNYX_DASHBOARD_URL` are set. Variables added or changed after a deployment take effect on the next deployment.
 
@@ -108,7 +169,9 @@ Numbers added before the switch to OIDC may still have a `TELNYX_API_KEY` variab
 - `app/api/telnyx/inbound/route.ts` receives Telnyx events. It verifies the Ed25519 signature over `${telnyx-timestamp}|${body}` with a five-minute tolerance, and answers 401 when the key, headers or signature are wrong. It skips events it has already seen by `data.id`, because retries and the failover URL can deliver an event twice. It replies PONG to PING and waits for that reply to send before it returns, so Vercel doesn't stop the function early. Everything else (the feed, pairing, delivery statuses) runs after the response, so it answers well within Telnyx's 2 seconds.
 - `app/api/send/route.ts` takes `POST { text }` and texts the phone linked to this browser, or `POST { to, text, password }` when `SEND_FORM_PASSWORD` is set. It sends with the `telnyx` SDK (`client.messages.send`) and returns Telnyx's error detail when a send fails.
 - `app/api/session/route.ts` gives this browser its pairing code, its Messages link and its QR code.
-- `app/api/feed/route.ts` returns the live feed for the home page. When a delivery receipt is late, it asks Telnyx for the status once.
+- `app/api/feed/route.ts` returns the live feed for the home page, calls included. When a delivery receipt is late, it asks Telnyx for the status once.
+- `app/api/telnyx/voice/route.ts` receives call events and runs the AI call flow. See [Calls](#calls).
+- `app/api/call/route.ts` takes `POST {}` and calls the phone linked to this browser, or `POST { to, password }` when `CALL_FORM_PASSWORD` is set.
 
 ## Troubleshooting
 
@@ -124,6 +187,10 @@ Numbers added before the switch to OIDC may still have a `TELNYX_API_KEY` variab
 - **The inbound route answers 401.** Either `TELNYX_PUBLIC_KEY` is missing from this deployment, or the request didn't come from Telnyx. Redeploy after you connect the number.
 - **A text to a US mobile phone is "held by the carrier".** This is expected until your campaign is approved. Select **Register for US texting**, or open Telnyx and go to **US registration**.
 - **Your phone isn't a US number.** You can text the page from any country, but it can only text US numbers back.
+- **The page has no call section.** `TELNYX_CONNECTION_ID` isn't in this deployment. If your number has calling, redeploy.
+- **Calls fail with "Telnyx 403", or the logs for `/api/telnyx/voice` say "call command refused (403)".** Calling isn't enabled for your number's token yet. Telnyx turns it on for the number; once it's on, calls work without a redeploy. If it persists, contact support.
+- **A call rings out, or goes quiet after the greeting.** Check the function logs for `/api/telnyx/voice`: every event and every failed command is logged there. Make sure the production domain is public (no Deployment Protection) and that you redeployed after Vercel added `TELNYX_CONNECTION_ID`.
+- **"Call me back" says "Call or text your number with this page's code first".** This browser isn't linked to a phone yet. Call your number and key in the 4-digit code, or text the `PING` code.
 
 ## Local development
 

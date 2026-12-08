@@ -14,6 +14,11 @@ export function newCode(): string {
   return code;
 }
 
+/** A 4-digit code for callers: phones key digits, not letters. */
+export function newCallCode(): string {
+  return String(crypto.randomInt(10_000)).padStart(4, "0");
+}
+
 /**
  * Telnyx's default keywords. Telnyx handles them on the messaging profile:
  * it blocks or unblocks the sender and sends the confirmation text itself,

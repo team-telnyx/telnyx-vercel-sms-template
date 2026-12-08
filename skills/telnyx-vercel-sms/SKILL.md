@@ -1,6 +1,6 @@
 ---
 name: telnyx-vercel-sms
-description: Add a Telnyx US SMS phone number to a Vercel project through the Vercel Marketplace and wire up sending and receiving texts. Use when someone wants to send or receive SMS from a Vercel or Next.js app, mentions Telnyx on Vercel, the Vercel integration `telnyx` or `telnyx/phone-number`, the TELNYX_* environment variables, or Telnyx webhooks, 10DLC or SMS delivery errors in a Vercel project.
+description: Add a Telnyx US SMS phone number to a Vercel project through the Vercel Marketplace and wire up sending and receiving texts, and calls on numbers that have calling. Use when someone wants to send or receive SMS, or make or answer phone calls, from a Vercel or Next.js app, mentions Telnyx on Vercel, the Vercel integration `telnyx` or `telnyx/phone-number`, the TELNYX_* environment variables, or Telnyx webhooks, 10DLC or SMS delivery errors in a Vercel project.
 ---
 
 # Telnyx SMS on Vercel
@@ -12,7 +12,8 @@ Working example app: https://github.com/team-telnyx/telnyx-vercel-sms-template
 
 ## Know this before you start
 
-- **US only.** US local numbers, and they can only text US numbers. No voice, MMS or toll-free.
+- **US only.** US local numbers, and they can only text US numbers. No MMS or toll-free.
+- **Calls only when `TELNYX_CONNECTION_ID` is set.** That's the number's Call Control app. Calls go to US and Canadian numbers and use the same OIDC token as texts. See [9. Calls](#9-calls). Without it, the number is SMS only.
 - **Prepaid.** Credit is bought in Vercel, from $10. The number is $1.00 to activate, then $1.10 a month (includes $0.10 for SMS); texts and 10DLC fees come out of the same balance.
 - **A person has to do two things.** Accept the terms and pay for credit in Vercel, then pass a one-time identity check (government photo ID and a selfie). You cannot do either for them. Tell the user when it is their turn and wait.
 - **Texting US mobile phones needs 10DLC registration**, which takes about a week. Until then, sends to ordinary US mobiles fail. Receiving texts and texting other Telnyx numbers work straight away.
@@ -104,6 +105,8 @@ This pulls the Development environment. If you connected only some environments,
 | `TELNYX_MESSAGING_PROFILE_ID` | Optional. The messaging profile the number belongs to. Not needed to send: Telnyx picks it from the `from` number, so don't pass `messaging_profile_id`. |
 | `TELNYX_MESSAGING_WEBHOOK_URL` | Where Telnyx sends incoming texts and delivery receipts. Present once the number is assigned and a webhook is set (your `webhook_url`, or a connected project). |
 | `TELNYX_PUBLIC_KEY` | Base64 Ed25519 public key for checking webhook signatures. Can arrive with the number rather than at install. |
+| `TELNYX_CONNECTION_ID` | Only when the number has calling: its Call Control app, the `connection_id` for `POST /v2/calls`. Not a secret. |
+| `TELNYX_VOICE_WEBHOOK_URL` | Only when the number has calling: where call events go, `https://<production domain>/api/telnyx/voice` for a connected project. |
 | `TELNYX_DASHBOARD_URL` | When present: a link that opens the Telnyx dashboard through Vercel sign-in. Append `?to=messaging` (10DLC registration) or `?to=verify` (identity check). Fine to show in a page; it still needs Vercel sign-in. |
 
 Before the identity check passes, expect only `TELNYX_SERVICE_ACCOUNT_ID`, `TELNYX_TOKEN_URL` and `TELNYX_DASHBOARD_URL`, and maybe `TELNYX_PUBLIC_KEY`. Don't rename these or commit `.env.local`.
@@ -201,6 +204,46 @@ US carriers only deliver texts from registered business numbers. The user regist
 
 You can't register for the user, and code changes don't speed it up. Most rejections are about the website and the opt-in wording. Build and test with inbound texts and Telnyx-to-Telnyx sends while waiting.
 
+## 9. Calls
+
+Only when `TELNYX_CONNECTION_ID` is set. Calls use Call Control: Telnyx POSTs one signed event per step to `/api/telnyx/voice` (the same `TELNYX_PUBLIC_KEY` and signature check as texts), and your code answers 200 and sends commands with the same token as texts: the direct Vercel OIDC token for `https://api.telnyx.com/v2/iam/service_accounts/<TELNYX_SERVICE_ACCOUNT_ID>`, no API key. The route must live at exactly `app/api/telnyx/voice/route.ts`.
+
+Place a call (Next.js, `telnyx` SDK):
+
+```ts
+import { getVercelOidcToken } from "@vercel/oidc";
+import Telnyx from "telnyx";
+
+const token = await getVercelOidcToken({
+  audience: `https://api.telnyx.com/v2/iam/service_accounts/${process.env.TELNYX_SERVICE_ACCOUNT_ID}`,
+});
+const telnyx = new Telnyx({ apiKey: token, maxRetries: 0 });
+const { data } = await telnyx.calls.dial({
+  connection_id: process.env.TELNYX_CONNECTION_ID!,
+  from: process.env.TELNYX_PHONE_NUMBER!,
+  to: "+14155550123", // US or Canada only; never 911, 933 or N11
+  timeout_secs: 30,
+  time_limit_secs: 300,
+});
+// data.call_control_id: send commands to it as its events arrive at /api/telnyx/voice.
+```
+
+Answer with Telnyx AI (no assistant to create; Telnyx runs the conversation):
+
+- `call.initiated` (`direction: "incoming"`): `telnyx.calls.actions.answer(id, { client_state })`.
+- `call.answered`: `telnyx.calls.actions.gatherUsingAI(id, { greeting, parameters: <JSON Schema of the fields to collect>, voice: "AWS.Polly.Joanna-Neural" })`.
+- `call.ai_gather.ended`: the answers are in `data.payload.result`, the transcript in `data.payload.message_history`. Speak a reply with `speak`, then `hangup` on `call.speak.ended`.
+
+Rules, on top of the webhook rules in step 6:
+
+- `await` every command before returning. Vercel stops the function once the response is sent. Export `maxDuration = 30`.
+- Keep where the call is in `client_state` (base64 JSON). Each event is a new invocation; Telnyx sends the last `client_state` back.
+- Dedupe on `data.id`, and pass it as `command_id` so Telnyx ignores a repeated command.
+- Put your own auth in front of any route that dials. For a public page, dial only a phone that called or texted the page's code first, and cap calls per phone and per day. The template does this in `app/api/call/route.ts`.
+- **911.** Never dial 911, 933 or other N11 numbers from code. The number has no emergency (E911) address by default (standard Telnyx behaviour), Telnyx can't block 911, and a 911 call from a number without a registered address is charged a fee. See https://support.telnyx.com/en/articles/8712528-dialing-emergency-services.
+- **Consent.** The TCPA needs prior consent for calls with an artificial or prerecorded voice, AI voices included. Recording needs every party's consent in some states; this pattern records nothing.
+- **Streaming audio** to your own WebSocket on Vercel stops at the function's maximum duration (300 s on Hobby, 800 s on Pro). Prefer Telnyx AI (`gather_using_ai`, or `ai_assistant_start` with an assistant) for conversations.
+
 ## Common errors
 
 | What you see | Cause | Fix |
@@ -218,6 +261,8 @@ You can't register for the user, and code changes don't speed it up. Most reject
 | `/api/telnyx/inbound` answers 401 | `TELNYX_PUBLIC_KEY` missing from this deployment, body parsed before verifying, or the request isn't from Telnyx | Redeploy after connecting. Verify against the raw `req.text()` body. |
 | No inbound requests at all | Route not at `app/api/telnyx/inbound`, not deployed to production, production protected, or a custom `webhook_url` points elsewhere | Check `TELNYX_MESSAGING_WEBHOOK_URL` (after `vercel env pull`) and deploy the route to production. |
 | Install stops: "There's already a Telnyx account for …" | The team email (a free email provider, so no plus-address) already has a Telnyx account | A known limitation. Linking an existing Telnyx account isn't supported yet. |
+| HTTP **403** on `/v2/calls` or a call command | Calling isn't enabled for the number's token yet | Nothing to fix in code. Once Telnyx enables it, the same token works without a redeploy. If it persists, contact support. |
+| No requests on `/api/telnyx/voice` | `TELNYX_CONNECTION_ID` missing (the number has no calling), the route isn't at that path or isn't deployed to production, or production is protected | Check `TELNYX_VOICE_WEBHOOK_URL` after `vercel env pull`, and deploy the route to production. |
 | Sends stop working | Prepaid balance reached $0 | Add funds or set auto-recharge on the resource in Vercel. |
 | `connect` fails with a variable name conflict | The project already has a variable with the same name | Remove the old one with `vercel env rm`, or connect with `--prefix`, and update the code to match. |
 
@@ -230,9 +275,9 @@ You can't register for the user, and code changes don't speed it up. Most reject
 
 ## Limits
 
-- US local numbers only, sending to US numbers only. No voice, MMS, toll-free or short codes.
+- US local numbers only, texting US numbers only. Calls (when `TELNYX_CONNECTION_ID` is set) go to US and Canadian numbers. No MMS, toll-free or short codes.
 - One prepaid balance per installation, shared by all its numbers. Refunds of unused credit go through `support@telnyx.com`.
-- The short-lived Telnyx token can only send and read messages, and lasts about an hour.
+- The short-lived Telnyx token can only send and read messages (and control calls, when the number has calling), and lasts about an hour.
 - Each number has its own inbound destination: the first project connected to it with Production, unless you set `webhook_url` or choose another project or URL on the number in the Telnyx dashboard.
 - Deleting the resource releases the number for good. Uninstalling closes the Telnyx account.
 

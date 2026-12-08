@@ -18,6 +18,23 @@ export function dailySends(): number {
   return Number(process.env.DAILY_SEND_LIMIT) || 25;
 }
 
+/** Calls the page may place to one phone in the same window ("Call me back"). */
+export const PER_NUMBER_CALLS = 3;
+
+/**
+ * Calls this deployment may place per UTC day: "Call me back" in both modes.
+ * Override with DAILY_CALL_LIMIT. Incoming calls aren't capped here.
+ */
+export function dailyCalls(): number {
+  return Number(process.env.DAILY_CALL_LIMIT) || 10;
+}
+
+/** The longest call this app places, in seconds. Telnyx hangs up after it. */
+export const CALL_TIME_LIMIT_S = 300;
+
+/** Wrong call codes a caller may key or say before the call stops trying to pair. */
+export const CALL_CODE_ATTEMPTS = 3;
+
 /** Password attempts per IP address in the same window. */
 export const PASSWORD_ATTEMPTS = 10;
 
@@ -26,6 +43,9 @@ export const SESSIONS_PER_IP = 20;
 
 /** The counter key for today's sends (UTC). */
 export const dayKey = () => `rl:day:${new Date().toISOString().slice(0, 10).replace(/-/g, "")}`;
+
+/** The counter key for today's calls (UTC). Separate from texts. */
+export const callDayKey = () => `${dayKey()}:call`;
 
 /** The counter key for `what` in the current 10-minute window. */
 export const windowKey = (what: string) => `rl:${what}:${Math.floor(Date.now() / PER_NUMBER_WINDOW_MS)}`;

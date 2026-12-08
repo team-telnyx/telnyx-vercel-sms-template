@@ -3,7 +3,18 @@ import { useState } from "react";
 import { pingText } from "@/lib/format";
 import type { SessionInfo } from "./types";
 
-export function Hero({ number, formatted, session }: { number: string; formatted: string; session: SessionInfo | null }) {
+export function Hero({
+  number,
+  formatted,
+  session,
+  voice = false,
+}: {
+  number: string;
+  formatted: string;
+  session: SessionInfo | null;
+  /** Calling is set up: lead with "Call", because US texting waits for registration and calls don't. */
+  voice?: boolean;
+}) {
   const [copied, setCopied] = useState(false);
   const ping = session ? pingText(session.code) : null;
 
@@ -27,17 +38,35 @@ export function Hero({ number, formatted, session }: { number: string; formatted
           Your Telnyx number
         </p>
         <h1 id="hero-number" className="hero-number">
+          {voice ? "Call " : null}
           {formatted}
         </h1>
-        <p className="hero-line">Text it from your phone. The message shows up here in a second.</p>
+        {voice ? (
+          <p className="hero-line">
+            From your phone. Telnyx AI answers, and the call shows up here as it happens. You can text it too; texts to
+            US mobiles start once your number is registered.
+          </p>
+        ) : (
+          <p className="hero-line">Text it from your phone. The message shows up here in a second.</p>
+        )}
         <div className="actions">
+          {voice ? (
+            <a className="btn btn-primary" href={`tel:${number}`}>
+              Call
+            </a>
+          ) : null}
           <button type="button" className="btn btn-copy" onClick={copy}>
             <span aria-live="polite">{copied ? "Copied" : "Copy number"}</span>
           </button>
           <a className="btn btn-sms" href={session?.smsHref ?? `sms:${number}`}>
-            Open Messages
+            {voice ? "Text instead" : "Open Messages"}
           </a>
         </div>
+        {voice && !session?.paired && session?.callCode ? (
+          <p className="code-line">
+            When it answers, key in <b className="mono">{session.callCode}</b> to link this page to your phone.
+          </p>
+        ) : null}
         <p className="code-line">
           {session?.paired ? (
             <>

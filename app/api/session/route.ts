@@ -3,14 +3,16 @@ import { PAIR_TTL_S, SESSIONS_PER_IP, WINDOW_TTL_S, windowKey } from "@/lib/limi
 import { formatUs, qrPayload, smsHref } from "@/lib/format";
 import { qrSvg } from "@/lib/qr";
 import { readSid, newSid, sidCookie } from "@/lib/session";
-import { bump, count, getSession, newPairing } from "@/lib/store";
+import { bump, count, getSession, newCallPairing, newPairing } from "@/lib/store";
 import { US_E164 } from "@/lib/telnyx";
+import { callRefusal, voiceEnabled } from "@/lib/voice";
 
 export const dynamic = "force-dynamic";
 
 /**
  * POST -> this browser's pairing code, plus the Messages link and QR code
- * that pre-fill "PING <code>".
+ * that pre-fill "PING <code>". When calling is set up (TELNYX_CONNECTION_ID),
+ * also a 4-digit `callCode` that a caller keys in to link their phone.
  *
  * POST, not GET, so link previews and crawlers never create codes (each one
  * is a cache write). The page calls it from the browser once it's visible.
@@ -37,6 +39,8 @@ export async function POST(req: Request) {
   const session = await getSession(sid);
   const pairing = session ? null : await newPairing(sid);
   const code = pairing?.code ?? null;
+  const voice = voiceEnabled();
+  const callPairing = voice && !session ? await newCallPairing(sid) : null;
   const ua = req.headers.get("user-agent") ?? "";
   const svg = await qrSvg(qrPayload(number, code));
 
@@ -48,7 +52,15 @@ export async function POST(req: Request) {
       smsHref: smsHref(number, code, ua),
       qrSvg: svg,
       qrAlt: `QR code that opens Messages with ${code ? `PING ${code}` : "PING"} to ${formatUs(number)}`,
-      paired: session ? { last4: session.last4, canSend: US_E164.test(session.number) } : null,
+      // Only when calling is set up, so SMS-only deployments answer exactly as before.
+      ...(voice ? { callCode: callPairing?.code ?? null } : {}),
+      paired: session
+        ? {
+            last4: session.last4,
+            canSend: US_E164.test(session.number),
+            ...(voice ? { canCall: callRefusal(session.number) === null } : {}),
+          }
+        : null,
     },
     { headers },
   );

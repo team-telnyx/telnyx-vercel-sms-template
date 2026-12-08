@@ -1,0 +1,445 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { POST as voiceHook } from "@/app/api/telnyx/voice/route";
+import { POST as inbound } from "@/app/api/telnyx/inbound/route";
+import { POST as callRoute } from "@/app/api/call/route";
+import { POST as sessionPost } from "@/app/api/session/route";
+import { GET as feedGet, type FeedResponse } from "@/app/api/feed/route";
+import * as store from "@/lib/store";
+import { resetTelnyxTokenForTests } from "@/lib/telnyx";
+import { callRefusal, decodeState, encodeState, isServiceCode, readResult, summary } from "@/lib/voice";
+import { flushAfter, memoryCache } from "./helpers";
+import { cookieFrom, queued, received, signedHeaders, stubTelnyxEnv, telnyxReply } from "./fixtures";
+
+vi.mock("next/server", () => import("./helpers"));
+
+// The deployment's Vercel OIDC token, faked.
+const oidcMock = vi.hoisted(() => vi.fn());
+vi.mock("@vercel/oidc", () => ({ getVercelOidcToken: oidcMock }));
+
+const fetchMock = vi.fn();
+let mem: ReturnType<typeof memoryCache>;
+
+beforeEach(() => {
+  mem = memoryCache();
+  store.setCacheForTests(mem.cache);
+  vi.stubGlobal("fetch", fetchMock);
+  stubTelnyxEnv();
+  vi.stubEnv("TELNYX_CONNECTION_ID", "cc-app-1");
+  vi.stubEnv("CALL_FORM_PASSWORD", "");
+  vi.spyOn(console, "log").mockImplementation(() => {});
+  vi.spyOn(console, "error").mockImplementation(() => {});
+});
+afterEach(() => {
+  fetchMock.mockReset();
+  vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
+  vi.restoreAllMocks();
+});
+
+const CALLER = "+14155550123";
+const OUR_NUMBER = "+13125550100";
+const ok = () => telnyxReply(200, { data: { result: "ok" } });
+
+let n = 0;
+function callEvent(
+  eventType: string,
+  payload: Record<string, unknown> = {},
+  opts: { id?: string; callId?: string; dir?: "in" | "out"; step?: "answering" | "gathering" | "summary" } = {},
+) {
+  const dir = opts.dir ?? "in";
+  return JSON.stringify({
+    data: {
+      id: opts.id ?? `evt-call-${++n}`,
+      event_type: eventType,
+      payload: {
+        call_control_id: opts.callId ?? "v3:call-1",
+        call_session_id: "sess-1",
+        direction: dir === "in" ? "incoming" : "outgoing",
+        from: dir === "in" ? CALLER : OUR_NUMBER,
+        to: dir === "in" ? OUR_NUMBER : CALLER,
+        ...(opts.step ? { client_state: encodeState({ dir, step: opts.step }) } : {}),
+        ...payload,
+      },
+    },
+  });
+}
+
+const hook = async (body: string, headers: Record<string, string> = signedHeaders(body)) => {
+  const res = await voiceHook(new Request("https://app.test/api/telnyx/voice", { method: "POST", body, headers }));
+  await flushAfter();
+  return res;
+};
+const newSession = async () => {
+  const res = await sessionPost(new Request("https://app.test/api/session", { method: "POST" }));
+  return { cookie: cookieFrom(res), json: (await res.json()) as { code: string; callCode?: string | null; paired: unknown } };
+};
+const feed = async (cookie?: string) =>
+  (await (await feedGet(new Request("https://app.test/api/feed", { headers: cookie ? { cookie } : {} }))).json()) as Extract<
+    FeedResponse,
+    { ver: number | null }
+  >;
+const callAs = (cookie: string | null, body: unknown = {}, ip = "203.0.113.7") =>
+  callRoute(
+    new Request("https://app.test/api/call", {
+      method: "POST",
+      body: JSON.stringify(body),
+      headers: { ...(cookie ? { cookie } : {}), "x-real-ip": ip },
+    }),
+  );
+const url = (i = 0) => String(fetchMock.mock.calls[i][0]);
+const sentBody = (i = 0) => JSON.parse(fetchMock.mock.calls[i][1].body);
+const dialed = (to = CALLER, callId = "v3:out-1") =>
+  telnyxReply(200, {
+    data: { call_control_id: callId, call_leg_id: "leg-1", call_session_id: `sess-${callId}`, is_alive: false, record_type: "call", to },
+  });
+
+/** Pair a browser with CALLER by texting its code. */
+async function pairedBySms(from = CALLER) {
+  const s = await newSession();
+  fetchMock.mockResolvedValueOnce(telnyxReply(200, queued("pong-1", from)));
+  const body = received(`PING ${s.json.code}`, { from });
+  await inbound(new Request("https://app.test/api/telnyx/inbound", { method: "POST", body, headers: signedHeaders(body) }));
+  await flushAfter();
+  fetchMock.mockReset();
+  return s.cookie;
+}
+
+describe("POST /api/telnyx/voice: signature and dedupe", () => {
+  it("refuses an unsigned or tampered webhook", async () => {
+    const body = callEvent("call.initiated");
+    expect((await hook(body, { "content-type": "application/json" })).status).toBe(401);
+    expect((await hook(body.replace("v3:call-1", "v3:call-2"), signedHeaders(body))).status).toBe(401);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("is inert without TELNYX_CONNECTION_ID: 200, no commands", async () => {
+    vi.stubEnv("TELNYX_CONNECTION_ID", "");
+    const res = await hook(callEvent("call.initiated"));
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true, ignored: true });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("handles an event once, also on a fresh instance (cache-backed dedupe)", async () => {
+    fetchMock.mockImplementation(async () => ok());
+    const body = callEvent("call.initiated", {}, { id: "evt-dup" });
+    await hook(body);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const again = await hook(body);
+    expect(await again.json()).toEqual({ ok: true, duplicate: true });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // A new function instance: fresh modules (an empty Map), the same shared cache.
+    vi.resetModules();
+    (await import("@/lib/store")).setCacheForTests(mem.cache);
+    const fresh = await import("@/app/api/telnyx/voice/route");
+    const res = await fresh.POST(new Request("https://app.test/api/telnyx/voice", { method: "POST", body, headers: signedHeaders(body) }));
+    expect(await res.json()).toEqual({ ok: true, duplicate: true });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("answers 200 when a command fails (the caller hung up), so Telnyx doesn't retry", async () => {
+    fetchMock.mockResolvedValueOnce(telnyxReply(422, { errors: [{ code: "90018", title: "Call has already ended" }] }));
+    const res = await hook(callEvent("call.answered", {}, { step: "answering" }));
+    expect(res.status).toBe(200);
+  });
+});
+
+describe("POST /api/telnyx/voice: the call flow", () => {
+  it("call.initiated (incoming): answers before responding, with the key and client_state", async () => {
+    let answered = false;
+    fetchMock.mockImplementationOnce(async () => {
+      await new Promise((r) => setTimeout(r, 10));
+      answered = true;
+      return ok();
+    });
+    const body = callEvent("call.initiated", {}, { id: "evt-init" });
+    const res = await voiceHook(new Request("https://app.test/api/telnyx/voice", { method: "POST", body, headers: signedHeaders(body) }));
+    expect(answered).toBe(true);
+    expect(res.status).toBe(200);
+    expect(url()).toBe("https://api.telnyx.com/v2/calls/v3:call-1/actions/answer");
+    // The same token source as texts (here the test key; on Vercel, the OIDC token).
+    expect(new Headers(fetchMock.mock.calls[0][1].headers).get("authorization")).toBe("Bearer KEY_TEST");
+    expect(sentBody()).toMatchObject({ command_id: "evt-init" });
+    expect(decodeState(sentBody().client_state)).toEqual({ dir: "in", step: "answering" });
+    await flushAfter();
+    const f = await feed();
+    expect(f.items?.[0]).toMatchObject({ kind: "call", dir: "in", last4: "•••0123", mine: false, call: { status: "ringing" } });
+  });
+
+  it("call.initiated (outgoing) sends no command: /api/call already placed it", async () => {
+    await hook(callEvent("call.initiated", {}, { dir: "out", step: "answering" }));
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("call.answered: starts gather_using_ai with the greeting and the fields to collect", async () => {
+    fetchMock.mockResolvedValueOnce(ok());
+    await hook(callEvent("call.answered", {}, { step: "answering" }));
+    expect(url()).toMatch(/\/v2\/calls\/v3:call-1\/actions\/gather_using_ai$/);
+    const b = sentBody();
+    expect(b.greeting).toBe("Hi, this is your Vercel app. What can I help with?");
+    expect(Object.keys(b.parameters.properties)).toEqual(["name", "reason", "code"]);
+    expect(b.parameters.required).toEqual(["name", "reason"]);
+    expect(b.send_message_history_updates).toBe(true);
+    expect(decodeState(b.client_state)).toEqual({ dir: "in", step: "gathering" });
+  });
+
+  it("call.answered on 'Call me back' uses the call-back greeting", async () => {
+    fetchMock.mockResolvedValueOnce(ok());
+    await hook(callEvent("call.answered", {}, { dir: "out", step: "answering" }));
+    expect(sentBody().greeting).toBe("Hi, this is your Vercel app calling you back. What can I help with?");
+  });
+
+  it("call.ai_gather.ended: speaks a summary; speak.ended: hangs up; hangup: card ends", async () => {
+    fetchMock.mockImplementation(async () => ok());
+    await hook(callEvent("call.initiated"));
+    await hook(
+      callEvent(
+        "call.ai_gather.ended",
+        {
+          status: "valid",
+          result: { name: "Sam", reason: "check my order" },
+          message_history: [
+            { role: "assistant", content: "Hi, this is your Vercel app. What can I help with?" },
+            { role: "user", content: "I'm Sam, checking my order." },
+          ],
+        },
+        { step: "gathering" },
+      ),
+    );
+    expect(url(1)).toMatch(/\/actions\/speak$/);
+    expect(sentBody(1).payload).toBe("Thanks, Sam. I've noted: check my order. You'll see this on the web page now. Goodbye.");
+    expect(decodeState(sentBody(1).client_state)).toEqual({ dir: "in", step: "summary" });
+
+    await hook(callEvent("call.speak.ended", {}, { step: "summary" }));
+    expect(url(2)).toMatch(/\/actions\/hangup$/);
+
+    // A speak.ended that isn't the summary hangs nothing up.
+    await hook(callEvent("call.speak.ended", {}, { step: "gathering" }));
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+
+    await hook(callEvent("call.hangup", { hangup_cause: "normal_clearing" }));
+    const f = await feed();
+    // Strangers see that a call happened, never what was said.
+    expect(f.items?.[0]).toEqual(expect.objectContaining({ kind: "call", call: { status: "ended" }, mine: false }));
+    expect(JSON.stringify(f)).not.toContain("Sam");
+  });
+
+  it("a call hung up while ringing shows as not answered", async () => {
+    fetchMock.mockImplementation(async () => ok());
+    await hook(callEvent("call.initiated"));
+    await hook(callEvent("call.hangup", { hangup_cause: "originator_cancel" }));
+    expect((await feed()).items?.[0].call).toEqual({ status: "missed" });
+  });
+
+  it("turns away a phone that called 3 times in 10 minutes, as busy, before answering", async () => {
+    fetchMock.mockImplementation(async () => ok());
+    for (let i = 0; i < 3; i++) await hook(callEvent("call.initiated", {}, { callId: `v3:c${i}` }));
+    await hook(callEvent("call.initiated", {}, { callId: "v3:c4" }));
+    expect(url(3)).toMatch(/\/v2\/calls\/v3:c4\/actions\/reject$/);
+    expect(sentBody(3)).toMatchObject({ cause: "USER_BUSY" });
+  });
+});
+
+describe("pairing a browser by phone call", () => {
+  it("the session offers a 4-digit call code only when calling is set up", async () => {
+    const s = await newSession();
+    expect(s.json.callCode).toMatch(/^\d{4}$/);
+    vi.stubEnv("TELNYX_CONNECTION_ID", "");
+    const plain = await newSession();
+    expect("callCode" in plain.json).toBe(false);
+  });
+
+  it("keying in the code links the caller's phone; the browser then sees the transcript", async () => {
+    fetchMock.mockImplementation(async () => ok());
+    const s = await newSession();
+    await hook(callEvent("call.initiated"));
+    for (const digit of s.json.callCode as string) await hook(callEvent("call.dtmf.received", { digit }));
+    await hook(
+      callEvent("call.ai_gather.message_history_updated", {
+        message_history: [{ role: "user", content: "Hello there" }],
+      }),
+    );
+    const f = await feed(s.cookie);
+    expect(f.paired).toEqual({ last4: "•••0123" });
+    expect(f.items?.[0]).toMatchObject({ mine: true, call: { status: "ringing", transcript: [{ role: "user", text: "Hello there" }] } });
+  });
+
+  it("saying the code works too (the AI's `code` field)", async () => {
+    fetchMock.mockImplementation(async () => ok());
+    const s = await newSession();
+    await hook(callEvent("call.initiated"));
+    await hook(callEvent("call.ai_gather.ended", { result: { name: "Ana", reason: "demo", code: `${s.json.callCode}` } }, { step: "gathering" }));
+    const f = await feed(s.cookie);
+    expect(f.paired).toEqual({ last4: "•••0123" });
+    expect(f.items?.[0].call?.result).toEqual({ name: "Ana", reason: "demo" });
+  });
+
+  it("stops trying after 3 wrong codes in one call", async () => {
+    fetchMock.mockImplementation(async () => ok());
+    const s = await newSession();
+    const right = s.json.callCode as string;
+    const wrong = right === "0000" ? "1111" : "0000";
+    for (let i = 0; i < 3; i++) for (const d of wrong) await hook(callEvent("call.dtmf.received", { digit: d }));
+    for (const d of right) await hook(callEvent("call.dtmf.received", { digit: d }));
+    expect((await feed(s.cookie)).paired).toBeNull();
+  });
+});
+
+describe("POST /api/call", () => {
+  it("explains itself without TELNYX_CONNECTION_ID", async () => {
+    vi.stubEnv("TELNYX_CONNECTION_ID", "");
+    const res = await callAs(null);
+    expect(res.status).toBe(503);
+    expect(((await res.json()) as { error: string }).error).toContain("TELNYX_CONNECTION_ID");
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("refuses a browser that hasn't paired, and ignores a `to` without a password", async () => {
+    const res = await callAs(null, { to: "+16465550199" });
+    expect(res.status).toBe(401);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("calls only the paired phone, with the connection id, client_state and a time limit", async () => {
+    const cookie = await pairedBySms();
+    fetchMock.mockResolvedValueOnce(dialed());
+    const res = await callAs(cookie, { to: "+16465550199" });
+    expect(res.status).toBe(200);
+    expect(url()).toBe("https://api.telnyx.com/v2/calls");
+    expect(sentBody()).toMatchObject({ connection_id: "cc-app-1", from: OUR_NUMBER, to: CALLER, time_limit_secs: 300, timeout_secs: 30 });
+    expect(decodeState(sentBody().client_state)).toEqual({ dir: "out", step: "answering" });
+    const f = await feed(cookie);
+    expect(f.items?.[0]).toMatchObject({ kind: "call", dir: "out", mine: true, call: { status: "ringing" } });
+    // No delivery-status lookups for a call.
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("pairs by phone call too: a phone that keyed in the code can be called back", async () => {
+    fetchMock.mockImplementation(async () => ok());
+    const s = await newSession();
+    for (const digit of s.json.callCode as string) await hook(callEvent("call.dtmf.received", { digit }));
+    fetchMock.mockReset();
+    fetchMock.mockResolvedValueOnce(dialed());
+    expect((await callAs(s.cookie)).status).toBe(200);
+    expect(sentBody()).toMatchObject({ to: CALLER });
+  });
+
+  it("allows 3 calls per phone per 10 minutes", async () => {
+    const cookie = await pairedBySms();
+    fetchMock.mockImplementation(async () => dialed(CALLER, `v3:${Math.random()}`));
+    for (let i = 0; i < 3; i++) expect((await callAs(cookie)).status).toBe(200);
+    expect((await callAs(cookie)).status).toBe(429);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it("stops at DAILY_CALL_LIMIT (default 10), counted separately from texts", async () => {
+    vi.stubEnv("DAILY_CALL_LIMIT", "1");
+    vi.stubEnv("DAILY_SEND_LIMIT", "1");
+    // The PONG used up today's one text; calls have their own cap.
+    const cookie = await pairedBySms();
+    fetchMock.mockImplementation(async () => dialed(CALLER, `v3:${Math.random()}`));
+    expect((await callAs(cookie)).status).toBe(200);
+    const res = await callAs(cookie);
+    expect(res.status).toBe(429);
+    expect(((await res.json()) as { error: string }).error).toContain("calls for today");
+  });
+
+  it("uses the direct Vercel OIDC token, like texts: no API key", async () => {
+    const cookie = await pairedBySms();
+    resetTelnyxTokenForTests();
+    vi.stubEnv("TELNYX_API_KEY", "");
+    vi.stubEnv("TELNYX_SERVICE_ACCOUNT_ID", "sa-1");
+    oidcMock.mockResolvedValue("vercel-oidc-jwt");
+    fetchMock.mockResolvedValueOnce(dialed());
+    expect((await callAs(cookie)).status).toBe(200);
+    expect(oidcMock).toHaveBeenCalledWith({ audience: "https://api.telnyx.com/v2/iam/service_accounts/sa-1" });
+    expect(new Headers(fetchMock.mock.calls[0][1].headers).get("authorization")).toBe("Bearer vercel-oidc-jwt");
+  });
+
+  it("passes a 403 through with a hint: calling isn't enabled for the token yet", async () => {
+    const cookie = await pairedBySms();
+    fetchMock.mockResolvedValueOnce(telnyxReply(403, { errors: [{ code: "10010", title: "Forbidden" }] }));
+    const res = await callAs(cookie);
+    expect(res.status).toBe(403);
+    expect(((await res.json()) as { error: string }).error).toContain("troubleshooting");
+  });
+
+  describe("password mode", () => {
+    it("is off without CALL_FORM_PASSWORD, even with SEND_FORM_PASSWORD set", async () => {
+      vi.stubEnv("SEND_FORM_PASSWORD", "hunter2");
+      const res = await callAs(null, { to: "+16465550199", password: "hunter2" });
+      expect(res.status).toBe(403);
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it("calls any US or Canadian number with the right password", async () => {
+      vi.stubEnv("CALL_FORM_PASSWORD", "dial-me");
+      fetchMock.mockResolvedValueOnce(dialed("+14165550123"));
+      const res = await callAs(null, { to: "+1 (416) 555-0123", password: "dial-me" });
+      expect(res.status).toBe(200);
+      expect(sentBody()).toMatchObject({ to: "+14165550123" });
+    });
+
+    it("never dials 911, 933, N11 codes or +1 Caribbean numbers", async () => {
+      vi.stubEnv("CALL_FORM_PASSWORD", "dial-me");
+      for (const to of ["911", "+1911", "933", "411", "+14159115555", "+19115550123", "+18765550123", "+447700900123"]) {
+        const res = await callAs(null, { to, password: "dial-me" }, `198.51.100.${++n % 250}`);
+        expect(res.status, to).toBe(400);
+      }
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it("allows 10 wrong passwords per IP address per 10 minutes", async () => {
+      vi.stubEnv("CALL_FORM_PASSWORD", "dial-me");
+      for (let i = 0; i < 10; i++) expect((await callAs(null, { to: "+16465550199", password: `g${i}` })).status).toBe(401);
+      expect((await callAs(null, { to: "+16465550199", password: "dial-me" })).status).toBe(429);
+      expect(fetchMock).not.toHaveBeenCalled();
+      fetchMock.mockResolvedValueOnce(dialed("+16465550199"));
+      expect((await callAs(null, { to: "+16465550199", password: "dial-me" }, "198.51.100.1")).status).toBe(200);
+    });
+
+    it("counts toward the daily cap", async () => {
+      vi.stubEnv("CALL_FORM_PASSWORD", "dial-me");
+      vi.stubEnv("DAILY_CALL_LIMIT", "1");
+      fetchMock.mockImplementation(async () => dialed("+16465550199", `v3:${Math.random()}`));
+      expect((await callAs(null, { to: "+16465550199", password: "dial-me" })).status).toBe(200);
+      expect((await callAs(null, { to: "+16465550198", password: "dial-me" })).status).toBe(429);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+  });
+});
+
+describe("lib/voice", () => {
+  it("isServiceCode: 911, 933 and every N11, in any form", () => {
+    for (const s of ["911", "+1911", "1-911", "933", "211", "311", "411", "511", "611", "711", "811", "+1 (911) 555-0123", "+14155115555"]) {
+      expect(isServiceCode(s), s).toBe(true);
+    }
+    for (const s of ["+14155550123", "112", "+16465550199", "999"]) expect(isServiceCode(s), s).toBe(false);
+  });
+
+  it("callRefusal: US and Canada only", () => {
+    expect(callRefusal("+14155550123")).toBeNull();
+    expect(callRefusal("+16045550123")).toBeNull();
+    expect(callRefusal("+18095550123")).toMatch(/US or Canadian/);
+    expect(callRefusal("+442071838750")).toMatch(/US or Canadian/);
+    expect(callRefusal("911")).toMatch(/never calls 911/);
+  });
+
+  it("readResult keeps short strings and only a 4-digit code; summary reads naturally", () => {
+    expect(readResult({ name: " Sam ", reason: "x".repeat(500), code: "1 2 3 4" })).toEqual({
+      name: "Sam",
+      reason: "x".repeat(160),
+      code: "1234",
+    });
+    expect(readResult({ code: "12" })).toEqual({ name: undefined, reason: undefined });
+    expect(readResult(null)).toEqual({ name: undefined, reason: undefined });
+    expect(summary({})).toBe("Thanks. You'll see this on the web page now. Goodbye.");
+  });
+
+  it("client_state round-trips and ignores anything else", () => {
+    expect(decodeState(encodeState({ dir: "out", step: "summary" }))).toEqual({ dir: "out", step: "summary" });
+    expect(decodeState("not base64 json")).toBeNull();
+    expect(decodeState(undefined)).toBeNull();
+  });
+});
