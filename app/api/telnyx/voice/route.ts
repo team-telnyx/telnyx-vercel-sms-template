@@ -16,9 +16,11 @@ import {
 import { callControl, TelnyxError, verifyTelnyxWebhook } from "@/lib/telnyx";
 import {
   CALL_CODE,
+  codesFromTranscript,
   type CallState,
   decodeState,
   encodeState,
+  GATHER_INSTRUCTIONS,
   GATHER_PARAMETERS,
   GREETING,
   readResult,
@@ -32,6 +34,11 @@ import {
  *
  * The integration points your number's Call Control app here when you
  * connect the number to this project (TELNYX_VOICE_WEBHOOK_URL holds the URL).
+ * That's when calls go to your app. When they go to your AI assistant, your
+ * phone or nobody (TELNYX_CALLS_GO_TO), only "Call me back" calls come here.
+ * So the route answers every incoming call it gets, without checking
+ * TELNYX_CALLS_GO_TO: that variable only changes on the next deploy, and a
+ * call routed here means calls go to your app now.
  *
  * The call flow, for a call to your number and for "Call me back":
  *  1. call.initiated (incoming): answer. A phone that called more than 3
@@ -44,7 +51,9 @@ import {
  *  4. call.speak.ended: hang up.
  * Each step updates the call card on the page. A caller who keys in (or says)
  * the page's 4-digit code links their phone to that browser, which then sees
- * the transcript and result. Nothing is recorded.
+ * the transcript and result. Keyed digits arrive as separate webhooks about
+ * half a second apart and can race (see addDigit in lib/store.ts), so a code
+ * the AI hears as a whole user turn ("9063") pairs too. Nothing is recorded.
  *
  * Rules that matter:
  *  - Verify the signature first and fail closed (401). Never trust the body.
@@ -80,7 +89,7 @@ type Payload = {
   status?: string;
   message_history?: { role?: string; content?: string }[];
 };
-type CallEvent = { data?: { id?: string; event_type?: string; payload?: Payload } };
+type CallEvent = { data?: { id?: string; event_type?: string; occurred_at?: string; payload?: Payload } };
 
 /** The transcript the page shows: the last few turns, trimmed. */
 const MAX_TURNS = 12;
@@ -120,7 +129,8 @@ export async function POST(req: Request) {
   console.log("call event", eventType, dir, state?.step ?? "-", last4(phone));
 
   try {
-    await handle(eventType, id, callId, dir, state, phone, p);
+    const at = Date.parse(event.data?.occurred_at ?? "") || Date.now();
+    await handle(eventType, id, at, callId, dir, state, phone, p);
   } catch (e) {
     // The caller may have hung up already; Telnyx then refuses the command.
     // Log it and still answer 200, so Telnyx doesn't retry the event.
@@ -137,6 +147,7 @@ export async function POST(req: Request) {
 async function handle(
   eventType: string,
   eventId: string,
+  at: number,
   callId: string,
   dir: CallState["dir"],
   state: CallState | null,
@@ -149,6 +160,8 @@ async function handle(
     case "call.initiated": {
       // "Call me back" calls also send call.initiated: /api/call already made their card.
       if (p.direction !== "incoming" || !phone) return;
+      // Answer whatever TELNYX_CALLS_GO_TO says: Telnyx sends incoming calls here only when calls
+      // go to your app, and this deployment's copy of the variable is stale until you redeploy.
       const recent = windowKey(`call-in:${phone}`);
       if ((await count(recent)) >= PER_NUMBER_CALLS) {
         // Busy, before answering: the caller isn't charged and neither are you.
@@ -178,6 +191,8 @@ async function handle(
         t.calls.actions.gatherUsingAI(callId, {
           greeting: GREETING[dir],
           parameters: GATHER_PARAMETERS,
+          // A keyed or spoken page code is acknowledged, never taken as an answer.
+          assistant: { instructions: GATHER_INSTRUCTIONS },
           voice: VOICE,
           // Live transcript on the page: one small webhook per turn.
           send_message_history_updates: true,
@@ -191,12 +206,14 @@ async function handle(
     case "call.dtmf.received":
       // The caller keys in the page's code: link this phone to that browser.
       if (p.digit && /^\d$/.test(p.digit) && phone) {
-        const code = await addDigit(callId, p.digit);
-        if (code) await pair(callId, code, phone);
+        for (const code of await addDigit(callId, { d: p.digit, at, id: eventId })) {
+          if (await pair(callId, code, phone)) break;
+        }
       }
       return;
 
     case "call.ai_gather.message_history_updated":
+      if (phone) await pairFromTranscript(callId, p.message_history, phone);
       card({ transcript: transcript(p.message_history) });
       return;
 
@@ -210,7 +227,9 @@ async function handle(
           command_id: eventId,
         }),
       );
-      if (result.code && phone) await pair(callId, result.code, phone);
+      if (phone && !(await pairFromTranscript(callId, p.message_history, phone)) && result.code) {
+        await pair(callId, result.code, phone);
+      }
       const { code: _code, ...shown } = result;
       card({ status: "summary", result: shown, transcript: transcript(p.message_history) });
       return;
@@ -233,18 +252,37 @@ async function handle(
   }
 }
 
-/** Link the phone on this call to the browser showing `code`. A few tries per call. */
-async function pair(callId: string, code: string, phone: string) {
-  if (!CALL_CODE.test(code)) return;
+/**
+ * Link the phone on this call to the browser showing `code`. Returns true once
+ * this call has linked a browser. Each different wrong code counts once, up to
+ * CALL_CODE_ATTEMPTS per call; the same code offered again (by a later digit,
+ * or by the transcript) isn't tried or counted twice.
+ */
+async function pair(callId: string, code: string, phone: string): Promise<boolean> {
+  if ((await count(`callpaired:${callId}`)) > 0) return true;
+  if (!CALL_CODE.test(code)) return false;
+  const tried = `calltried:${callId}:${code}`;
+  if ((await count(tried)) > 0) return false;
   const tries = `calltries:${callId}`;
-  if ((await count(tries)) >= CALL_CODE_ATTEMPTS) return;
+  if ((await count(tries)) >= CALL_CODE_ATTEMPTS) return false;
+  await bump(tried, WINDOW_TTL_S);
   const sid = await claimCallPairing(code);
   if (!sid) {
     await bump(tries, WINDOW_TTL_S);
-    return;
+    return false;
   }
   await setSession(sid, phone, last4(phone));
+  await bump(`callpaired:${callId}`, WINDOW_TTL_S);
   console.log("call linked a browser", last4(phone));
+  return true;
+}
+
+/** Pair with a code the caller keyed or said, as the AI's transcript recorded it. */
+async function pairFromTranscript(callId: string, history: Payload["message_history"], phone: string): Promise<boolean> {
+  for (const code of codesFromTranscript(history)) {
+    if (await pair(callId, code, phone)) return true;
+  }
+  return false;
 }
 
 function transcript(history: Payload["message_history"]): CallInfo["transcript"] {

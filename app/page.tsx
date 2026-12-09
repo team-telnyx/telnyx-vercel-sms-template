@@ -1,6 +1,7 @@
 import { formatUs } from "@/lib/format";
 import { hasTelnyxCredential } from "@/lib/telnyx";
-import { voiceEnabled } from "@/lib/voice";
+import { browserCallAssistantId, callsGoTo, voiceEnabled } from "@/lib/voice";
+import type { CallsConfig } from "./types";
 import { dashboardLink, DOCS_URL, MARKETPLACE_URL, REPO_URL, SUPPORT_URL } from "./links";
 import { LiveDemo } from "./live-demo";
 import { RegisterCta } from "./register-cta";
@@ -17,8 +18,17 @@ export default function Home() {
   const preview = process.env.VERCEL_ENV === "preview";
   const prod = process.env.VERCEL_PROJECT_PRODUCTION_URL;
   const registerHref = dashboardLink("messaging");
-  // Calls: only when the number has a Call Control app. Otherwise the page is the SMS-only one.
-  const voice = voiceEnabled();
+  // Calls: only when the number has calling. Otherwise the page is the SMS-only one.
+  const mode = callsGoTo();
+  const voice = mode !== null;
+  const calls: CallsConfig | undefined = mode
+    ? {
+        mode,
+        canCallOut: voiceEnabled(),
+        browserAssistantId: browserCallAssistantId(),
+        dashboardHref: dashboardLink("dashboard"),
+      }
+    : undefined;
 
   let body: React.ReactNode;
   if (!hasTelnyxCredential()) {
@@ -56,7 +66,7 @@ export default function Home() {
         formatted={formatUs(number)}
         registerHref={registerHref}
         hasPassword={Boolean(process.env.SEND_FORM_PASSWORD)}
-        voice={voice}
+        calls={calls}
         hasCallPassword={Boolean(process.env.CALL_FORM_PASSWORD)}
         middle={<TravelDiagram />}
         register={<RegisterCta href={registerHref} docsHref={DOCS_URL} />}

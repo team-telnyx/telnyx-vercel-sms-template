@@ -5,7 +5,7 @@ import { qrSvg } from "@/lib/qr";
 import { readSid, newSid, sidCookie } from "@/lib/session";
 import { bump, count, getSession, newCallPairing, newPairing } from "@/lib/store";
 import { US_E164 } from "@/lib/telnyx";
-import { callRefusal, voiceEnabled } from "@/lib/voice";
+import { callRefusal, callsGoTo, voiceEnabled } from "@/lib/voice";
 
 export const dynamic = "force-dynamic";
 
@@ -40,7 +40,8 @@ export async function POST(req: Request) {
   const pairing = session ? null : await newPairing(sid);
   const code = pairing?.code ?? null;
   const voice = voiceEnabled();
-  const callPairing = voice && !session ? await newCallPairing(sid) : null;
+  // Keyed-in codes reach this app only when it answers the calls.
+  const callPairing = voice && callsGoTo() === "app" && !session ? await newCallPairing(sid) : null;
   const ua = req.headers.get("user-agent") ?? "";
   const svg = await qrSvg(qrPayload(number, code));
 

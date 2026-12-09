@@ -257,16 +257,53 @@ export async function updateCall(
   return next;
 }
 
+/** One keyed digit: `at` is the event's occurred_at, `id` its event id. */
+export type KeyedDigit = { d: string; at: number; id: string };
+
+/** The digits a call keeps: enough for a few tries at a 4-digit code. */
+const MAX_DIGITS = 16;
+
 /**
- * Collect the digits a caller keys in. Returns the last 4 once 4 are in, then
- * starts over.
+ * Digits seen by this function instance, per call. Each digit is its own
+ * webhook, often handled by the same warm instance, and this buffer doesn't
+ * depend on the cache having caught up.
  */
-export async function addDigit(callControlId: string, digit: string): Promise<string | null> {
-  const buf = `${(await get<string>(`dtmf:${callControlId}`)) ?? ""}${digit}`;
-  if (buf.length >= 4) {
-    await del(`dtmf:${callControlId}`);
-    return buf.slice(-4);
+const localDigits = new Map<string, { digits: KeyedDigit[]; touched: number }>();
+
+/**
+ * Record a keyed digit and return every 4-digit run that includes it.
+ *
+ * Race-tolerant, not race-proof. Digits arrive ~0.5 s apart as separate
+ * invocations, and the cache is eventually consistent across instances, so a
+ * read can miss the previous digit. This merges the cache's list with this
+ * instance's own buffer (by event id), orders by `occurred_at` rather than
+ * arrival, and offers every run containing the new digit, so a digit that
+ * arrives late or out of order still completes the code. A digit written by
+ * another instance that this one can't see yet can still be missed: the
+ * call's transcript (the AI hears the digits) is the fallback.
+ */
+export async function addDigit(callControlId: string, digit: KeyedDigit): Promise<string[]> {
+  const now = Date.now();
+  for (const [k, v] of localDigits) if (now - v.touched > 10 * 60_000) localDigits.delete(k);
+  const cached = (await get<KeyedDigit[]>(`dtmf:${callControlId}`)) ?? [];
+  const local = localDigits.get(callControlId)?.digits ?? [];
+  const byId = new Map<string, KeyedDigit>();
+  for (const x of [...cached, ...local, digit]) byId.set(x.id, x);
+  // A stable sort: digits with the same occurred_at keep the order they were seen in.
+  const all = [...byId.values()].sort((a, b) => a.at - b.at).slice(-MAX_DIGITS);
+  localDigits.set(callControlId, { digits: all, touched: now });
+  await set(`dtmf:${callControlId}`, all, 600);
+
+  const i = all.findIndex((x) => x.id === digit.id);
+  const runs: string[] = [];
+  // Every window of 4 that contains the new digit, newest first.
+  for (let start = Math.min(i, all.length - 4); start >= Math.max(0, i - 3); start--) {
+    runs.push(all.slice(start, start + 4).map((x) => x.d).join(""));
   }
-  await set(`dtmf:${callControlId}`, buf, 600);
-  return null;
+  return runs;
+}
+
+/** Tests only: forget this instance's digit buffers. */
+export function resetDigitsForTests() {
+  localDigits.clear();
 }

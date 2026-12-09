@@ -1,7 +1,39 @@
 "use client";
 import { useState } from "react";
 import { relativeTime } from "@/lib/format";
-import type { PublicItem, SessionInfo } from "./types";
+import { BrowserCall } from "./browser-call";
+import type { CallsConfig, CallsGoTo, PublicItem, SessionInfo } from "./types";
+
+/** Who answers calls to your number, in one line. */
+function CallsGoToLine({ mode, dashboardHref }: { mode: CallsGoTo; dashboardHref: string }) {
+  switch (mode) {
+    case "app":
+      return (
+        <p className="muted small calls-mode">
+          This call is handled by your app&apos;s code: <code>app/api/telnyx/voice/route.ts</code>
+        </p>
+      );
+    case "assistant":
+      return (
+        <p className="calls-mode">
+          Calls are answered by your Telnyx AI assistant (no code). Calls end after 10 minutes (5 while browser calls
+          are on).{" "}
+          <a className="link" href={dashboardHref}>
+            Change it in the Telnyx dashboard
+          </a>
+          : open the number, then Calls.
+        </p>
+      );
+    case "forward":
+      return (
+        <p className="calls-mode">
+          Calls ring your phone. To test, call from a different phone: calls from your forwarding phone hear busy.
+        </p>
+      );
+    case "nobody":
+      return <p className="calls-mode">Incoming calls hear busy (Calls go to: Nobody).</p>;
+  }
+}
 
 type CallReply = { id?: string; error?: string };
 
@@ -33,6 +65,9 @@ const STATUS: Record<NonNullable<PublicItem["call"]>["status"], [tone: string, l
  * Below it, "Call me back" for the linked phone.
  */
 export function CallPanel(props: {
+  calls: CallsConfig;
+  /** Your number in E.164, for the "Call your assistant" link. */
+  number: string;
   items: PublicItem[];
   paired: SessionInfo["paired"];
   hasPassword: boolean;
@@ -51,9 +86,21 @@ export function CallPanel(props: {
     props.onCalled();
   }
 
+  const { mode, canCallOut, browserAssistantId, dashboardHref } = props.calls;
+  const appAnswers = mode === "app";
+
   return (
     <section className="card send" aria-labelledby="call-title">
       <h2 id="call-title">Calls</h2>
+      <CallsGoToLine mode={mode} dashboardHref={dashboardHref} />
+      {mode === "assistant" ? (
+        <div className="send-row">
+          <a className="btn btn-primary" href={`tel:${props.number}`}>
+            Call your assistant
+          </a>
+        </div>
+      ) : null}
+      {browserAssistantId ? <BrowserCall assistantId={browserAssistantId} /> : null}
       {call?.call ? (
         <div className="call-card" aria-live="polite">
           <div className="meta">
@@ -86,30 +133,47 @@ export function CallPanel(props: {
                 </>
               ) : null}
             </dl>
-          ) : !call.mine ? (
+          ) : !call.mine && appAnswers ? (
             <p className="muted small">Key in this page&apos;s code during the call to see what was said here.</p>
           ) : null}
         </div>
-      ) : (
+      ) : appAnswers ? (
         <p className="muted">Waiting for your first call…</p>
-      )}
+      ) : null}
 
-      <div className="send-row call-me">
-        <button type="button" className="btn btn-primary" onClick={callMe} disabled={!props.paired?.canCall || busy}>
-          {busy ? "Calling…" : props.paired ? `Call me back at ${props.paired.last4}` : "Call me back"}
-        </button>
-      </div>
-      {!props.paired ? (
-        <p className="muted small">Call or text your number with this page&apos;s code first. Then this page can call that phone.</p>
-      ) : !props.paired.canCall ? (
-        <p className="muted small">This page only calls US and Canadian numbers. Your phone is {props.paired.last4}.</p>
-      ) : null}
-      {error ? (
-        <p className="notice" role="alert">
-          {error}
+      {canCallOut ? (
+        <>
+          {appAnswers ? null : (
+            <p className="muted small calls-mode">
+              &quot;Call me back&quot; is placed and handled by your app&apos;s code: <code>app/api/telnyx/voice/route.ts</code>
+            </p>
+          )}
+          <div className="send-row call-me">
+            <button type="button" className="btn btn-primary" onClick={callMe} disabled={!props.paired?.canCall || busy}>
+              {busy ? "Calling…" : props.paired ? `Call me back at ${props.paired.last4}` : "Call me back"}
+            </button>
+          </div>
+          {!props.paired ? (
+            <p className="muted small">
+              {appAnswers ? "Call or text" : "Text"} your number with this page&apos;s code first. Then this page can call that
+              phone.
+            </p>
+          ) : !props.paired.canCall ? (
+            <p className="muted small">This page only calls US and Canadian numbers. Your phone is {props.paired.last4}.</p>
+          ) : null}
+          {error ? (
+            <p className="notice" role="alert">
+              {error}
+            </p>
+          ) : null}
+          {props.hasPassword ? <PasswordCall onCalled={props.onCalled} /> : null}
+        </>
+      ) : (
+        <p className="muted small">
+          To place calls from this page, connect the number to this project in Vercel (it sets{" "}
+          <code>TELNYX_CONNECTION_ID</code>) and redeploy.
         </p>
-      ) : null}
-      {props.hasPassword ? <PasswordCall onCalled={props.onCalled} /> : null}
+      )}
     </section>
   );
 }

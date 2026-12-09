@@ -263,7 +263,7 @@ export async function callControl<T>(run: (telnyx: Telnyx) => Promise<T>): Promi
  * Call Control app's webhook (TELNYX_VOICE_WEBHOOK_URL, the
  * /api/telnyx/voice route).
  */
-export async function dial(to: string, opts: { clientState: string; timeLimitSecs: number }) {
+export async function dial(to: string, opts: { clientState: string; timeLimitSecs: number; webhookUrl?: string | null }) {
   const connectionId = process.env.TELNYX_CONNECTION_ID?.trim();
   if (!connectionId) {
     throw new TelnyxError(
@@ -287,6 +287,8 @@ export async function dial(to: string, opts: { clientState: string; timeLimitSec
       // Stop ringing after 30 seconds, and end the call after the time limit.
       timeout_secs: 30,
       time_limit_secs: opts.timeLimitSecs,
+      // Only when incoming calls don't come to this app: this call's events still do.
+      ...(opts.webhookUrl ? { webhook_url: opts.webhookUrl } : {}),
     }),
   );
   if (!res.data?.call_control_id) throw new TelnyxError("Telnyx 200: the response had no call data", 502);

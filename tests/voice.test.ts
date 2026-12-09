@@ -6,7 +6,7 @@ import { POST as sessionPost } from "@/app/api/session/route";
 import { GET as feedGet, type FeedResponse } from "@/app/api/feed/route";
 import * as store from "@/lib/store";
 import { resetTelnyxTokenForTests } from "@/lib/telnyx";
-import { callRefusal, decodeState, encodeState, isServiceCode, readResult, summary } from "@/lib/voice";
+import { callbackWebhookUrl, callRefusal, codesFromTranscript, decodeState, encodeState, isServiceCode, readResult, summary } from "@/lib/voice";
 import { flushAfter, memoryCache } from "./helpers";
 import { cookieFrom, queued, received, signedHeaders, stubTelnyxEnv, telnyxReply } from "./fixtures";
 
@@ -22,6 +22,7 @@ let mem: ReturnType<typeof memoryCache>;
 beforeEach(() => {
   mem = memoryCache();
   store.setCacheForTests(mem.cache);
+  store.resetDigitsForTests();
   vi.stubGlobal("fetch", fetchMock);
   stubTelnyxEnv();
   vi.stubEnv("TELNYX_CONNECTION_ID", "cc-app-1");
@@ -44,13 +45,14 @@ let n = 0;
 function callEvent(
   eventType: string,
   payload: Record<string, unknown> = {},
-  opts: { id?: string; callId?: string; dir?: "in" | "out"; step?: "answering" | "gathering" | "summary" } = {},
+  opts: { id?: string; callId?: string; dir?: "in" | "out"; step?: "answering" | "gathering" | "summary"; at?: number } = {},
 ) {
   const dir = opts.dir ?? "in";
   return JSON.stringify({
     data: {
       id: opts.id ?? `evt-call-${++n}`,
       event_type: eventType,
+      ...(opts.at ? { occurred_at: new Date(opts.at).toISOString() } : {}),
       payload: {
         call_control_id: opts.callId ?? "v3:call-1",
         call_session_id: "sess-1",
@@ -178,8 +180,12 @@ describe("POST /api/telnyx/voice: the call flow", () => {
     expect(url()).toMatch(/\/v2\/calls\/v3:call-1\/actions\/gather_using_ai$/);
     const b = sentBody();
     expect(b.greeting).toBe("Hi, this is your Vercel app. What can I help with?");
-    expect(Object.keys(b.parameters.properties)).toEqual(["name", "reason", "code"]);
+    // The page code isn't a field: a caller who keys it in first would "answer" with it and end the gather.
+    expect(Object.keys(b.parameters.properties)).toEqual(["name", "reason"]);
     expect(b.parameters.required).toEqual(["name", "reason"]);
+    // Instructions: a code is acknowledged and the conversation goes on.
+    expect(b.assistant.instructions).toContain("Thanks, you're linked to the page.");
+    expect(b.assistant.instructions).toMatch(/Never end the conversation because of a code/);
     expect(b.send_message_history_updates).toBe(true);
     expect(decodeState(b.client_state)).toEqual({ dir: "in", step: "gathering" });
   });
@@ -265,24 +271,174 @@ describe("pairing a browser by phone call", () => {
     expect(f.items?.[0]).toMatchObject({ mine: true, call: { status: "ringing", transcript: [{ role: "user", text: "Hello there" }] } });
   });
 
-  it("saying the code works too (the AI's `code` field)", async () => {
+  it("saying the code works too (\"my code is 1 1 5 4\" in the transcript)", async () => {
     fetchMock.mockImplementation(async () => ok());
     const s = await newSession();
+    const code = s.json.callCode as string;
     await hook(callEvent("call.initiated"));
-    await hook(callEvent("call.ai_gather.ended", { result: { name: "Ana", reason: "demo", code: `${s.json.callCode}` } }, { step: "gathering" }));
+    await hook(
+      callEvent(
+        "call.ai_gather.ended",
+        { result: { name: "Ana", reason: "demo" }, message_history: [{ role: "user", content: `My code is ${code.split("").join(" ")}.` }] },
+        { step: "gathering" },
+      ),
+    );
     const f = await feed(s.cookie);
     expect(f.paired).toEqual({ last4: "•••0123" });
     expect(f.items?.[0].call?.result).toEqual({ name: "Ana", reason: "demo" });
   });
 
-  it("stops trying after 3 wrong codes in one call", async () => {
+  it("the live bug: keying the code first still pairs, and the conversation carries on", async () => {
+    fetchMock.mockImplementation(async () => ok());
+    const s = await newSession();
+    const code = s.json.callCode as string;
+    await hook(callEvent("call.initiated"));
+    // Keyed first: the AI records it as the caller's first turn, acknowledges it and asks again.
+    await hook(
+      callEvent("call.ai_gather.message_history_updated", {
+        message_history: [
+          { role: "assistant", content: "Hi, this is your Vercel app. What can I help with?" },
+          { role: "user", content: code },
+          { role: "assistant", content: "Thanks, you're linked to the page. How can I help?" },
+        ],
+      }),
+    );
+    expect((await feed(s.cookie)).paired).toEqual({ last4: "•••0123" });
+    // The gather isn't over: no summary is spoken until call.ai_gather.ended.
+    expect(fetchMock.mock.calls.some((c) => String(c[0]).endsWith("/actions/speak"))).toBe(false);
+  });
+
+  it("stops trying after 5 different wrong codes in one call", async () => {
     fetchMock.mockImplementation(async () => ok());
     const s = await newSession();
     const right = s.json.callCode as string;
-    const wrong = right === "0000" ? "1111" : "0000";
-    for (let i = 0; i < 3; i++) for (const d of wrong) await hook(callEvent("call.dtmf.received", { digit: d }));
-    for (const d of right) await hook(callEvent("call.dtmf.received", { digit: d }));
+    const wrong = ["1111", "2222", "3333", "4444", "5555", "6666"].filter((c) => c !== right).slice(0, 5);
+    for (const code of wrong) await hook(said(code));
+    await hook(said(right));
     expect((await feed(s.cookie)).paired).toBeNull();
+  });
+
+  it("the same wrong code offered again counts once", async () => {
+    fetchMock.mockImplementation(async () => ok());
+    const s = await newSession();
+    const wrong = s.json.callCode === "0000" ? "1111" : "0000";
+    for (let i = 0; i < 8; i++) await hook(said(wrong));
+    await hook(said(s.json.callCode as string));
+    expect((await feed(s.cookie)).paired).toEqual({ last4: "•••0123" });
+  });
+});
+
+/** A transcript update whose newest user turn is `text`. */
+const said = (text: string, extra: { role: string; content: string }[] = []) =>
+  callEvent("call.ai_gather.message_history_updated", {
+    message_history: [{ role: "assistant", content: "Hi, this is your Vercel app. What can I help with?" }, ...extra, { role: "user", content: text }],
+  });
+
+/**
+ * The live race: each digit is its own webhook ~0.5 s apart, and a read from
+ * the Vercel runtime cache can miss the previous write. This cache returns
+ * the value from before the latest write for the digit buffer ("dtmf").
+ */
+function staleDigitCache() {
+  const base = memoryCache();
+  const prev = new Map<string, unknown>();
+  const lastName = new Map<string, string | undefined>();
+  const cache: typeof base.cache = {
+    ...base.cache,
+    async get(key) {
+      if (lastName.get(key) === "dtmf") return structuredClone(prev.get(key) ?? null);
+      return base.cache.get(key);
+    },
+    async set(key, value, o) {
+      prev.set(key, await base.cache.get(key));
+      lastName.set(key, o?.name);
+      return base.cache.set(key, value, o);
+    },
+  };
+  return cache;
+}
+
+describe("pairing races (keyed digits are separate webhooks)", () => {
+  it("fast keying with stale cache reads still pairs on a warm instance", async () => {
+    store.setCacheForTests(staleDigitCache());
+    fetchMock.mockImplementation(async () => ok());
+    const s = await newSession();
+    const t0 = Date.now();
+    const digits = (s.json.callCode as string).split("");
+    for (const [i, digit] of digits.entries()) await hook(callEvent("call.dtmf.received", { digit }, { at: t0 + i * 500 }));
+    expect((await feed(s.cookie)).paired).toEqual({ last4: "•••0123" });
+  });
+
+  it("digits that arrive out of order pair by occurred_at", async () => {
+    fetchMock.mockImplementation(async () => ok());
+    const s = await newSession();
+    const t0 = Date.now();
+    const digits = (s.json.callCode as string).split("").map((digit, i) => ({ digit, at: t0 + i * 500 }));
+    for (const i of [0, 1, 3, 2]) await hook(callEvent("call.dtmf.received", { digit: digits[i].digit }, { at: digits[i].at }));
+    expect((await feed(s.cookie)).paired).toEqual({ last4: "•••0123" });
+  });
+
+  it("digits split across cold instances get lost, and the transcript pairs instead (the live bug)", async () => {
+    const cache = staleDigitCache();
+    store.setCacheForTests(cache);
+    fetchMock.mockImplementation(async () => ok());
+    const s = await newSession();
+    const code = s.json.callCode as string;
+    const t0 = Date.now();
+    // Each digit on a fresh function instance: empty in-memory buffer, stale cache.
+    for (const [i, digit] of code.split("").entries()) {
+      vi.resetModules();
+      (await import("@/lib/store")).setCacheForTests(cache);
+      const fresh = (await import("@/app/api/telnyx/voice/route")).POST;
+      const body = callEvent("call.dtmf.received", { digit }, { at: t0 + i * 500 });
+      await fresh(new Request("https://app.test/api/telnyx/voice", { method: "POST", body, headers: signedHeaders(body) }));
+    }
+    expect((await feed(s.cookie)).paired).toBeNull();
+    // Telnyx's AI heard the keyed digits as one user turn.
+    await hook(said(code));
+    expect((await feed(s.cookie)).paired).toEqual({ last4: "•••0123" });
+  });
+
+  it("codesFromTranscript: digits alone or after 'code' / 'my code is', nothing inside other words", () => {
+    const user = (content: string) => [{ role: "user", content }];
+    for (const t of ["1154", "1 1 5 4", "11-54.", "Code 1154", "my code is 1 1 5 4.", "The code is, 1154", "page code: 1154"]) {
+      expect(codesFromTranscript(user(t)), t).toEqual(["1154"]);
+    }
+    for (const t of ["my zip is 1154", "1154 Main Street", "call 11540", "my code is 115", "code 1154 and my name is Sam"]) {
+      expect(codesFromTranscript(user(t)), t).toEqual([]);
+    }
+  });
+
+  it("transcript codes allow spaces, dashes and a full stop, and only whole user turns count", async () => {
+    fetchMock.mockImplementation(async () => ok());
+    const s = await newSession();
+    const code = s.json.callCode as string;
+    // An assistant turn, or a user turn with other words, doesn't pair.
+    await hook(
+      callEvent("call.ai_gather.message_history_updated", {
+        message_history: [
+          { role: "assistant", content: code },
+          { role: "user", content: `my code is ${code} and my name is Sam` },
+        ],
+      }),
+    );
+    expect((await feed(s.cookie)).paired).toBeNull();
+    await hook(said(`${code.slice(0, 2)}-${code.slice(2)}.`));
+    expect((await feed(s.cookie)).paired).toEqual({ last4: "•••0123" });
+  });
+
+  it("call.ai_gather.ended pairs from the transcript too", async () => {
+    fetchMock.mockImplementation(async () => ok());
+    const s = await newSession();
+    const code = s.json.callCode as string;
+    await hook(
+      callEvent(
+        "call.ai_gather.ended",
+        { result: { name: "Ana", reason: "read a code" }, message_history: [{ role: "user", content: code.split("").join(" ") }] },
+        { step: "gathering" },
+      ),
+    );
+    expect((await feed(s.cookie)).paired).toEqual({ last4: "•••0123" });
   });
 });
 
@@ -407,6 +563,75 @@ describe("POST /api/call", () => {
       expect((await callAs(null, { to: "+16465550198", password: "dial-me" })).status).toBe(429);
       expect(fetchMock).toHaveBeenCalledTimes(1);
     });
+  });
+});
+
+describe("calls go to the app, an AI assistant, your phone or nobody (TELNYX_CALLS_GO_TO)", () => {
+  it("app mode (or unset): 'Call me back' leaves the webhook to the Call Control app, as before", async () => {
+    for (const mode of ["", "app"]) {
+      vi.stubEnv("TELNYX_CALLS_GO_TO", mode);
+      const cookie = await pairedBySms();
+      fetchMock.mockResolvedValueOnce(dialed());
+      expect((await callAs(cookie)).status).toBe(200);
+      expect(sentBody()).not.toHaveProperty("webhook_url");
+      fetchMock.mockReset();
+      mem = memoryCache();
+      store.setCacheForTests(mem.cache);
+    }
+  });
+
+  it.each(["assistant", "forward", "nobody"])("%s mode: 'Call me back' still works, and its events come to this app", async (mode) => {
+    vi.stubEnv("TELNYX_CALLS_GO_TO", mode);
+    vi.stubEnv("TELNYX_VOICE_WEBHOOK_URL", "");
+    vi.stubEnv("VERCEL_PROJECT_PRODUCTION_URL", "my-app.vercel.app");
+    const cookie = await pairedBySms();
+    fetchMock.mockResolvedValueOnce(dialed());
+    expect((await callAs(cookie)).status).toBe(200);
+    expect(sentBody()).toMatchObject({ connection_id: "cc-app-1", to: CALLER, webhook_url: "https://my-app.vercel.app/api/telnyx/voice" });
+  });
+
+  it("the callback webhook prefers TELNYX_VOICE_WEBHOOK_URL, then the production domain, then the request's own domain", () => {
+    const env = (e: Record<string, string>) => ({ TELNYX_CONNECTION_ID: "cc", TELNYX_CALLS_GO_TO: "assistant", ...e });
+    expect(callbackWebhookUrl("https://x.test/api/call", env({ TELNYX_VOICE_WEBHOOK_URL: "https://set.test/api/telnyx/voice" }))).toBe(
+      "https://set.test/api/telnyx/voice",
+    );
+    expect(callbackWebhookUrl("https://x.test/api/call", env({ VERCEL_PROJECT_PRODUCTION_URL: "prod.test" }))).toBe(
+      "https://prod.test/api/telnyx/voice",
+    );
+    expect(callbackWebhookUrl("https://x.test/api/call", env({}))).toBe("https://x.test/api/telnyx/voice");
+    expect(callbackWebhookUrl("https://x.test/api/call", { TELNYX_CONNECTION_ID: "cc" })).toBeNull();
+  });
+
+  it.each(["assistant", "forward", "nobody"])(
+    "stale %s env (switched to 'Your Vercel app', not redeployed yet): an incoming call is answered and the AI gather starts",
+    async (mode) => {
+      vi.stubEnv("TELNYX_CALLS_GO_TO", mode);
+      fetchMock.mockImplementation(async () => ok());
+      await hook(callEvent("call.initiated", {}, { id: `evt-init-${mode}` }));
+      expect(url(0)).toBe("https://api.telnyx.com/v2/calls/v3:call-1/actions/answer");
+      expect(sentBody(0)).toMatchObject({ command_id: `evt-init-${mode}` });
+      expect(decodeState(sentBody(0).client_state)).toEqual({ dir: "in", step: "answering" });
+      await hook(callEvent("call.answered", {}, { id: `evt-ans-${mode}`, step: "answering" }));
+      expect(url(1)).toBe("https://api.telnyx.com/v2/calls/v3:call-1/actions/gather_using_ai");
+      expect(sentBody(1).greeting).toBe("Hi, this is your Vercel app. What can I help with?");
+      expect(fetchMock.mock.calls.some((c) => String(c[0]).endsWith("/actions/reject"))).toBe(false);
+      expect((await feed()).items?.[0]).toMatchObject({ kind: "call", dir: "in", call: { status: "listening" } });
+    },
+  );
+
+  it("in other modes, 'Call me back' calls still run the AI flow in this app", async () => {
+    vi.stubEnv("TELNYX_CALLS_GO_TO", "assistant");
+    fetchMock.mockResolvedValueOnce(ok());
+    await hook(callEvent("call.answered", {}, { dir: "out", step: "answering" }));
+    expect(url()).toBe("https://api.telnyx.com/v2/calls/v3:call-1/actions/gather_using_ai");
+  });
+
+  it("the session offers a call code only when the app answers calls", async () => {
+    expect((await newSession()).json.callCode).toMatch(/^\d{4}$/);
+    vi.stubEnv("TELNYX_CALLS_GO_TO", "assistant");
+    const s = await newSession();
+    expect(s.json.callCode).toBeNull();
+    expect(s.json.code).toBeTruthy();
   });
 });
 

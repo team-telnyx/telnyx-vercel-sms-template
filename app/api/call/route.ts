@@ -13,7 +13,7 @@ import {
 import { readSid } from "@/lib/session";
 import { bump, count, getSession, numberHash, updateCall } from "@/lib/store";
 import { checkSendPassword, dial, TelnyxError } from "@/lib/telnyx";
-import { callRefusal, encodeState, voiceEnabled } from "@/lib/voice";
+import { callbackWebhookUrl, callRefusal, encodeState, voiceEnabled } from "@/lib/voice";
 
 /**
  * POST {} -> "Call me back": calls the phone that paired with this browser
@@ -22,6 +22,9 @@ import { callRefusal, encodeState, voiceEnabled } from "@/lib/voice";
  *
  * The number comes from the server-side session, never from the request, so
  * a stranger who opens the page can only ever call their own phone.
+ *
+ * It works whoever answers incoming calls (TELNYX_CALLS_GO_TO): when that
+ * isn't your app, the call names this app's voice route as its webhook.
  *
  * POST { to, password } -> calls any US or Canadian number. Only when
  * CALL_FORM_PASSWORD is set on the project; otherwise it's refused. Each IP
@@ -69,6 +72,7 @@ export async function POST(req: Request) {
     const call = await dial(to, {
       clientState: encodeState({ dir: "out", step: "answering" }),
       timeLimitSecs: CALL_TIME_LIMIT_S,
+      webhookUrl: callbackWebhookUrl(req.url),
     });
     // Awaited, so the page's next poll already shows the call.
     await Promise.all([

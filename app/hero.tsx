@@ -1,20 +1,31 @@
 "use client";
 import { useState } from "react";
 import { pingText } from "@/lib/format";
-import type { SessionInfo } from "./types";
+import type { CallsGoTo, SessionInfo } from "./types";
+
+/** One line on who answers: your code (programmable calls) or Telnyx (the AI assistant). */
+const HERO_LINE: Record<Exclude<CallsGoTo, "nobody">, string> = {
+  app: "From your phone. Your app's code answers, with Telnyx AI doing the talking, and the call shows up here as it happens.",
+  assistant: "From your phone. Your Telnyx AI assistant answers: Telnyx runs the whole call, no code.",
+  forward: "From another phone: calls to this number ring your phone. Calls from your forwarding phone itself hear busy.",
+};
 
 export function Hero({
   number,
   formatted,
   session,
-  voice = false,
+  calls,
 }: {
   number: string;
   formatted: string;
   session: SessionInfo | null;
-  /** Calling is set up: lead with "Call", because US texting waits for registration and calls don't. */
-  voice?: boolean;
+  /**
+   * Who answers calls. When someone does, lead with "Call", because US
+   * texting waits for registration and calls don't.
+   */
+  calls?: CallsGoTo;
 }) {
+  const voice = calls === "app" || calls === "assistant" || calls === "forward";
   const [copied, setCopied] = useState(false);
   const ping = session ? pingText(session.code) : null;
 
@@ -43,8 +54,8 @@ export function Hero({
         </h1>
         {voice ? (
           <p className="hero-line">
-            From your phone. Telnyx AI answers, and the call shows up here as it happens. You can text it too; texts to
-            US mobiles start once your number is registered.
+            {HERO_LINE[calls as Exclude<CallsGoTo, "nobody">]} You can text it too; texts to US mobiles start once your
+            number is registered.
           </p>
         ) : (
           <p className="hero-line">Text it from your phone. The message shows up here in a second.</p>
