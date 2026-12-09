@@ -148,25 +148,40 @@ export const GREETING = {
  * What the Telnyx AI collects during the call, as a JSON Schema. Telnyx runs
  * the conversation and posts the answers in `call.ai_gather.ended`. Add your
  * own fields here.
+ *
+ * The page's 4-digit code isn't a field: a caller who keys it in first would
+ * otherwise "answer" with it and the AI would end the call. The route reads
+ * the code from the transcript instead (codesFromTranscript).
  */
 export const GATHER_PARAMETERS = {
   type: "object",
   properties: {
-    name: { type: "string", description: "The caller's first name." },
-    reason: { type: "string", description: "Why they are calling, in one short sentence." },
-    code: {
-      type: "string",
-      description: "Only if the caller reads out a 4-digit code from the web page: those 4 digits, no spaces.",
-    },
+    name: { type: "string", description: "The caller's first name, as they said it." },
+    reason: { type: "string", description: "Why they are calling, in one short sentence, in their words." },
   },
   required: ["name", "reason"],
 };
 
+/**
+ * The AI's system instructions for the gather (`assistant.instructions`):
+ * keyed or spoken page codes are acknowledged and the conversation goes on.
+ */
+export const GATHER_INSTRUCTIONS = [
+  "You answer phone calls for a demo web app. Find out the caller's first name and why they are calling, then finish.",
+  "The web page shows a 4-digit code. If the caller keys in or says 4 digits (for example \"1154\" or \"my code is 1 1 5 4\"), that is the page code: it is not their name and not their reason.",
+  "When that happens, reply only \"Thanks, you're linked to the page.\" and then ask how you can help, or ask for whatever you still need.",
+  "Never end the conversation because of a code, and never use a code, \"unknown\" or a guess as the name or the reason: ask again instead.",
+].join(" ");
+
 /** The 4-digit code a caller keys in or says to link their phone to the page. */
 export const CALL_CODE = /^\d{4}$/;
 
-/** A whole user turn that is just 4 digits, with optional spaces, dashes or a final full stop. */
-const CODE_TURN = /^\d(?:[\s-]*\d){3}[.!]?$/;
+/**
+ * A whole user turn that is just the code: 4 digits with optional spaces or
+ * dashes, optionally after "code", "my code is" or "the code is", and an
+ * optional final full stop.
+ */
+const CODE_TURN = /^(?:(?:(?:my|the|page)\s+)?code(?:\s+is)?[\s,:]*)?\d(?:[\s-]*\d){3}[.!]?$/i;
 
 /**
  * Codes the caller keyed or said, from the AI's transcript, newest first.

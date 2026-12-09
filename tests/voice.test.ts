@@ -6,7 +6,7 @@ import { POST as sessionPost } from "@/app/api/session/route";
 import { GET as feedGet, type FeedResponse } from "@/app/api/feed/route";
 import * as store from "@/lib/store";
 import { resetTelnyxTokenForTests } from "@/lib/telnyx";
-import { callbackWebhookUrl, callRefusal, decodeState, encodeState, isServiceCode, readResult, summary } from "@/lib/voice";
+import { callbackWebhookUrl, callRefusal, codesFromTranscript, decodeState, encodeState, isServiceCode, readResult, summary } from "@/lib/voice";
 import { flushAfter, memoryCache } from "./helpers";
 import { cookieFrom, queued, received, signedHeaders, stubTelnyxEnv, telnyxReply } from "./fixtures";
 
@@ -180,8 +180,12 @@ describe("POST /api/telnyx/voice: the call flow", () => {
     expect(url()).toMatch(/\/v2\/calls\/v3:call-1\/actions\/gather_using_ai$/);
     const b = sentBody();
     expect(b.greeting).toBe("Hi, this is your Vercel app. What can I help with?");
-    expect(Object.keys(b.parameters.properties)).toEqual(["name", "reason", "code"]);
+    // The page code isn't a field: a caller who keys it in first would "answer" with it and end the gather.
+    expect(Object.keys(b.parameters.properties)).toEqual(["name", "reason"]);
     expect(b.parameters.required).toEqual(["name", "reason"]);
+    // Instructions: a code is acknowledged and the conversation goes on.
+    expect(b.assistant.instructions).toContain("Thanks, you're linked to the page.");
+    expect(b.assistant.instructions).toMatch(/Never end the conversation because of a code/);
     expect(b.send_message_history_updates).toBe(true);
     expect(decodeState(b.client_state)).toEqual({ dir: "in", step: "gathering" });
   });
@@ -267,14 +271,41 @@ describe("pairing a browser by phone call", () => {
     expect(f.items?.[0]).toMatchObject({ mine: true, call: { status: "ringing", transcript: [{ role: "user", text: "Hello there" }] } });
   });
 
-  it("saying the code works too (the AI's `code` field)", async () => {
+  it("saying the code works too (\"my code is 1 1 5 4\" in the transcript)", async () => {
     fetchMock.mockImplementation(async () => ok());
     const s = await newSession();
+    const code = s.json.callCode as string;
     await hook(callEvent("call.initiated"));
-    await hook(callEvent("call.ai_gather.ended", { result: { name: "Ana", reason: "demo", code: `${s.json.callCode}` } }, { step: "gathering" }));
+    await hook(
+      callEvent(
+        "call.ai_gather.ended",
+        { result: { name: "Ana", reason: "demo" }, message_history: [{ role: "user", content: `My code is ${code.split("").join(" ")}.` }] },
+        { step: "gathering" },
+      ),
+    );
     const f = await feed(s.cookie);
     expect(f.paired).toEqual({ last4: "•••0123" });
     expect(f.items?.[0].call?.result).toEqual({ name: "Ana", reason: "demo" });
+  });
+
+  it("the live bug: keying the code first still pairs, and the conversation carries on", async () => {
+    fetchMock.mockImplementation(async () => ok());
+    const s = await newSession();
+    const code = s.json.callCode as string;
+    await hook(callEvent("call.initiated"));
+    // Keyed first: the AI records it as the caller's first turn, acknowledges it and asks again.
+    await hook(
+      callEvent("call.ai_gather.message_history_updated", {
+        message_history: [
+          { role: "assistant", content: "Hi, this is your Vercel app. What can I help with?" },
+          { role: "user", content: code },
+          { role: "assistant", content: "Thanks, you're linked to the page. How can I help?" },
+        ],
+      }),
+    );
+    expect((await feed(s.cookie)).paired).toEqual({ last4: "•••0123" });
+    // The gather isn't over: no summary is spoken until call.ai_gather.ended.
+    expect(fetchMock.mock.calls.some((c) => String(c[0]).endsWith("/actions/speak"))).toBe(false);
   });
 
   it("stops trying after 5 different wrong codes in one call", async () => {
@@ -366,6 +397,16 @@ describe("pairing races (keyed digits are separate webhooks)", () => {
     // Telnyx's AI heard the keyed digits as one user turn.
     await hook(said(code));
     expect((await feed(s.cookie)).paired).toEqual({ last4: "•••0123" });
+  });
+
+  it("codesFromTranscript: digits alone or after 'code' / 'my code is', nothing inside other words", () => {
+    const user = (content: string) => [{ role: "user", content }];
+    for (const t of ["1154", "1 1 5 4", "11-54.", "Code 1154", "my code is 1 1 5 4.", "The code is, 1154", "page code: 1154"]) {
+      expect(codesFromTranscript(user(t)), t).toEqual(["1154"]);
+    }
+    for (const t of ["my zip is 1154", "1154 Main Street", "call 11540", "my code is 115", "code 1154 and my name is Sam"]) {
+      expect(codesFromTranscript(user(t)), t).toEqual([]);
+    }
   });
 
   it("transcript codes allow spaces, dashes and a full stop, and only whole user turns count", async () => {

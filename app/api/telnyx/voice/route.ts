@@ -21,6 +21,7 @@ import {
   type CallState,
   decodeState,
   encodeState,
+  GATHER_INSTRUCTIONS,
   GATHER_PARAMETERS,
   GREETING,
   readResult,
@@ -193,6 +194,8 @@ async function handle(
         t.calls.actions.gatherUsingAI(callId, {
           greeting: GREETING[dir],
           parameters: GATHER_PARAMETERS,
+          // A keyed or spoken page code is acknowledged, never taken as an answer.
+          assistant: { instructions: GATHER_INSTRUCTIONS },
           voice: VOICE,
           // Live transcript on the page: one small webhook per turn.
           send_message_history_updates: true,
