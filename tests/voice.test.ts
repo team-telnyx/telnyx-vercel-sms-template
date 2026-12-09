@@ -602,14 +602,22 @@ describe("calls go to the app, an AI assistant, your phone or nobody (TELNYX_CAL
     expect(callbackWebhookUrl("https://x.test/api/call", { TELNYX_CONNECTION_ID: "cc" })).toBeNull();
   });
 
-  it.each(["assistant", "forward", "nobody"])("%s mode: an incoming call that reaches this app anyway is declined as busy", async (mode) => {
-    vi.stubEnv("TELNYX_CALLS_GO_TO", mode);
-    fetchMock.mockResolvedValueOnce(ok());
-    await hook(callEvent("call.initiated", {}, { id: `evt-${mode}` }));
-    expect(url()).toBe("https://api.telnyx.com/v2/calls/v3:call-1/actions/reject");
-    expect(sentBody()).toMatchObject({ cause: "USER_BUSY", command_id: `evt-${mode}` });
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-  });
+  it.each(["assistant", "forward", "nobody"])(
+    "stale %s env (switched to 'Your Vercel app', not redeployed yet): an incoming call is answered and the AI gather starts",
+    async (mode) => {
+      vi.stubEnv("TELNYX_CALLS_GO_TO", mode);
+      fetchMock.mockImplementation(async () => ok());
+      await hook(callEvent("call.initiated", {}, { id: `evt-init-${mode}` }));
+      expect(url(0)).toBe("https://api.telnyx.com/v2/calls/v3:call-1/actions/answer");
+      expect(sentBody(0)).toMatchObject({ command_id: `evt-init-${mode}` });
+      expect(decodeState(sentBody(0).client_state)).toEqual({ dir: "in", step: "answering" });
+      await hook(callEvent("call.answered", {}, { id: `evt-ans-${mode}`, step: "answering" }));
+      expect(url(1)).toBe("https://api.telnyx.com/v2/calls/v3:call-1/actions/gather_using_ai");
+      expect(sentBody(1).greeting).toBe("Hi, this is your Vercel app. What can I help with?");
+      expect(fetchMock.mock.calls.some((c) => String(c[0]).endsWith("/actions/reject"))).toBe(false);
+      expect((await feed()).items?.[0]).toMatchObject({ kind: "call", dir: "in", call: { status: "listening" } });
+    },
+  );
 
   it("in other modes, 'Call me back' calls still run the AI flow in this app", async () => {
     vi.stubEnv("TELNYX_CALLS_GO_TO", "assistant");

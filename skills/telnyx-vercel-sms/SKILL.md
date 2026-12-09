@@ -222,7 +222,7 @@ The user picks who answers in the Telnyx dashboard you open from Vercel (Integra
 | `forward` | **Your phone.** Telnyx forwards to the user's mobile (US or Canada). Calls from that phone itself hear busy (no loops). Test from another phone. | Nothing for incoming calls. About $0.012/min while connected. |
 | `nobody` | **Nobody.** Callers hear busy. | Nothing. Free. |
 
-In every mode the app can still place calls with `TELNYX_CONNECTION_ID`. When calls don't go to the app, the Call Control app's webhook isn't yours, so pass `webhook_url: "https://<production domain>/api/telnyx/voice"` in `POST /v2/calls` to get that call's events. Don't answer incoming calls in code unless the mode is `app`.
+In every mode the app can still place calls with `TELNYX_CONNECTION_ID`. When calls don't go to the app, the Call Control app's webhook isn't yours, so pass `webhook_url: "https://<production domain>/api/telnyx/voice"` in `POST /v2/calls` to get that call's events. Answer every incoming call that reaches your route, whatever the deployment's `TELNYX_CALLS_GO_TO` says: Telnyx sends incoming calls there only in `app` mode, and the variable stays stale until the next deploy.
 
 ### Talk to the assistant from the browser
 

@@ -94,7 +94,7 @@ You pick who answers calls to your number in the Telnyx dashboard you open from 
 | **Your phone** | Telnyx forwards the call to your mobile (US or Canada). Test from another phone: Calls from that phone itself hear busy (no loops). | `forward` | about $0.012/min while connected |
 | **Nobody** | Callers hear busy. | `nobody` | Free |
 
-Whichever you pick, **Call me back** still works: your app places the call with `TELNYX_CONNECTION_ID`, and its events come to `/api/telnyx/voice`, which runs the AI conversation below. When calls don't go to your app, the call names that route as its webhook (`TELNYX_VOICE_WEBHOOK_URL`, else your production domain). If a call to your number still reaches `/api/telnyx/voice` in those modes, the route declines it as busy.
+Whichever you pick, **Call me back** still works: your app places the call with `TELNYX_CONNECTION_ID`, and its events come to `/api/telnyx/voice`, which runs the AI conversation below. When calls don't go to your app, the call names that route as its webhook (`TELNYX_VOICE_WEBHOOK_URL`, else your production domain). Incoming calls reach `/api/telnyx/voice` only when calls go to your app, so the route answers every one it gets without checking `TELNYX_CALLS_GO_TO`: after you switch back to **Your Vercel app**, calls work at once, and only the page waits for a redeploy.
 
 ### Talk to your assistant in the browser
 
