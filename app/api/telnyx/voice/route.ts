@@ -16,6 +16,7 @@ import {
 import { callControl, TelnyxError, verifyTelnyxWebhook } from "@/lib/telnyx";
 import {
   CALL_CODE,
+  callsGoTo,
   codesFromTranscript,
   type CallState,
   decodeState,
@@ -33,6 +34,8 @@ import {
  *
  * The integration points your number's Call Control app here when you
  * connect the number to this project (TELNYX_VOICE_WEBHOOK_URL holds the URL).
+ * That's when calls go to your app. When they go to your AI assistant, your
+ * phone or nobody (TELNYX_CALLS_GO_TO), only "Call me back" calls come here.
  *
  * The call flow, for a call to your number and for "Call me back":
  *  1. call.initiated (incoming): answer. A phone that called more than 3
@@ -154,6 +157,13 @@ async function handle(
     case "call.initiated": {
       // "Call me back" calls also send call.initiated: /api/call already made their card.
       if (p.direction !== "incoming" || !phone) return;
+      const mode = callsGoTo();
+      if (mode !== "app") {
+        // Calls go to your assistant, your phone or nobody, so this app doesn't answer them.
+        console.log(`incoming call declined: TELNYX_CALLS_GO_TO is "${mode}", not "app"`);
+        await callControl((t) => t.calls.actions.reject(callId, { cause: "USER_BUSY", command_id: eventId }));
+        return;
+      }
       const recent = windowKey(`call-in:${phone}`);
       if ((await count(recent)) >= PER_NUMBER_CALLS) {
         // Busy, before answering: the caller isn't charged and neither are you.

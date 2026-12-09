@@ -3,13 +3,72 @@
  * carries between webhooks.
  *
  * Calling is on when TELNYX_CONNECTION_ID is set: the Call Control app that
- * answers and places your number's calls. Without it, the page and routes
- * look and work exactly like the SMS-only template.
+ * places your number's calls, and answers them when calls go to your app.
+ * TELNYX_CALLS_GO_TO says who answers incoming calls. Without either, the
+ * page and routes look and work exactly like the SMS-only template.
  */
 
-/** True when this deployment has a Call Control app for its number. */
-export function voiceEnabled(env: Record<string, string | undefined> = process.env): boolean {
+type Env = Record<string, string | undefined>;
+
+/**
+ * True when this deployment has a Call Control app for its number, so it can
+ * place calls ("Call me back"). That works whatever answers incoming calls.
+ */
+export function voiceEnabled(env: Env = process.env): boolean {
   return Boolean(env.TELNYX_CONNECTION_ID?.trim());
+}
+
+/**
+ * Who answers calls to your number. You choose it in the Telnyx dashboard;
+ * the integration sets TELNYX_CALLS_GO_TO.
+ *  - app: your code (app/api/telnyx/voice/route.ts) gets every call event.
+ *  - assistant: your Telnyx AI assistant answers. Telnyx runs the call, no code.
+ *  - forward: calls ring your phone.
+ *  - nobody: callers hear busy.
+ */
+export type CallsGoTo = "app" | "assistant" | "forward" | "nobody";
+const CALLS_GO_TO: readonly CallsGoTo[] = ["app", "assistant", "forward", "nobody"];
+
+/**
+ * TELNYX_CALLS_GO_TO, or "app" when it isn't set and the number has a Call
+ * Control app (TELNYX_CONNECTION_ID). null: no calling at all, the SMS-only page.
+ */
+export function callsGoTo(env: Env = process.env): CallsGoTo | null {
+  const set = env.TELNYX_CALLS_GO_TO?.trim().toLowerCase() as CallsGoTo | undefined;
+  if (set && CALLS_GO_TO.includes(set)) return set;
+  return voiceEnabled(env) ? "app" : null;
+}
+
+/**
+ * The assistant a visitor may talk to from the browser, or null. Only when
+ * calls go to the assistant and TELNYX_ASSISTANT_WEB_CALLS is "on": anyone
+ * with the page open can start a call billed to your account. Telnyx must
+ * allow web calls on the assistant too, or the browser can't log in.
+ */
+export function browserCallAssistantId(env: Env = process.env): string | null {
+  const id = env.TELNYX_ASSISTANT_ID?.trim();
+  if (!id || callsGoTo(env) !== "assistant") return null;
+  return env.TELNYX_ASSISTANT_WEB_CALLS?.trim().toLowerCase() === "on" ? id : null;
+}
+
+/** Browser calls end after this long (the assistant has its own limit too). */
+export const BROWSER_CALL_LIMIT_MS = 5 * 60_000;
+
+/**
+ * Where "Call me back" sends its call events when your app doesn't answer
+ * incoming calls (calls go to the assistant, your phone or nobody). Then the
+ * Call Control app points somewhere else, so each call says where to send its
+ * events: TELNYX_VOICE_WEBHOOK_URL, else this project's production domain,
+ * else the domain the request came to. null in "app" mode: the app's own
+ * webhook is already this route.
+ */
+export function callbackWebhookUrl(requestUrl: string, env: Env = process.env): string | null {
+  if (callsGoTo(env) === "app") return null;
+  const set = env.TELNYX_VOICE_WEBHOOK_URL?.trim();
+  if (set) return set;
+  const prod = env.VERCEL_PROJECT_PRODUCTION_URL?.trim();
+  if (prod) return `https://${prod}/api/telnyx/voice`;
+  return new URL("/api/telnyx/voice", requestUrl).toString();
 }
 
 /** US and Canadian numbers in E.164 (the North American Numbering Plan): +1, then ten digits. */

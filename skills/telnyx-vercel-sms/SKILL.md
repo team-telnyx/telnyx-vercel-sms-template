@@ -13,7 +13,7 @@ Working example app: https://github.com/team-telnyx/telnyx-vercel-sms-template
 ## Know this before you start
 
 - **US only.** US local numbers, and they can only text US numbers. No MMS or toll-free.
-- **Calls only when `TELNYX_CONNECTION_ID` is set.** That's the number's Call Control app. Calls go to US and Canadian numbers and use the same OIDC token as texts. See [9. Calls](#9-calls). Without it, the number is SMS only.
+- **Calls only when `TELNYX_CONNECTION_ID` is set.** That's the number's Call Control app. Calls go to US and Canadian numbers and use the same OIDC token as texts. `TELNYX_CALLS_GO_TO` says who answers: your app's code, a Telnyx AI assistant (no code) or the user's phone. See [9. Calls](#9-calls). Without it, the number is SMS only.
 - **Prepaid.** Credit is bought in Vercel, from $10. The number is $1.00 to activate, then $1.10 a month (includes $0.10 for SMS); texts and 10DLC fees come out of the same balance.
 - **A person has to do two things.** Accept the terms and pay for credit in Vercel, then pass a one-time identity check (government photo ID and a selfie). You cannot do either for them. Tell the user when it is their turn and wait.
 - **Texting US mobile phones needs 10DLC registration**, which takes about a week. Until then, sends to ordinary US mobiles fail. Receiving texts and texting other Telnyx numbers work straight away.
@@ -106,7 +106,10 @@ This pulls the Development environment. If you connected only some environments,
 | `TELNYX_MESSAGING_WEBHOOK_URL` | Where Telnyx sends incoming texts and delivery receipts. Present once the number is assigned and a webhook is set (your `webhook_url`, or a connected project). |
 | `TELNYX_PUBLIC_KEY` | Base64 Ed25519 public key for checking webhook signatures. Can arrive with the number rather than at install. |
 | `TELNYX_CONNECTION_ID` | Only when the number has calling: its Call Control app, the `connection_id` for `POST /v2/calls`. Not a secret. |
-| `TELNYX_VOICE_WEBHOOK_URL` | Only when the number has calling: where call events go, `https://<production domain>/api/telnyx/voice` for a connected project. |
+| `TELNYX_VOICE_WEBHOOK_URL` | Only when the number has calling: where call events go, `https://<production domain>/api/telnyx/voice` for a connected project. Empty when calls don't go to the app. |
+| `TELNYX_CALLS_GO_TO` | Only when the number has calling: who answers calls, `app`, `assistant`, `forward` or `nobody`. Unset means `app` when `TELNYX_CONNECTION_ID` is set. Outbound calls with `TELNYX_CONNECTION_ID` work in every mode. |
+| `TELNYX_ASSISTANT_ID` | When calls go to the assistant: the Telnyx AI assistant's id. Not a secret. |
+| `TELNYX_ASSISTANT_WEB_CALLS` | `on` when the user allowed browser calls to the assistant. Off by default. |
 | `TELNYX_DASHBOARD_URL` | When present: a link that opens the Telnyx dashboard through Vercel sign-in. Append `?to=messaging` (10DLC registration) or `?to=verify` (identity check). Fine to show in a page; it still needs Vercel sign-in. |
 
 Before the identity check passes, expect only `TELNYX_SERVICE_ACCOUNT_ID`, `TELNYX_TOKEN_URL` and `TELNYX_DASHBOARD_URL`, and maybe `TELNYX_PUBLIC_KEY`. Don't rename these or commit `.env.local`.
@@ -206,7 +209,40 @@ You can't register for the user, and code changes don't speed it up. Most reject
 
 ## 9. Calls
 
-Only when `TELNYX_CONNECTION_ID` is set. Calls use Call Control: Telnyx POSTs one signed event per step to `/api/telnyx/voice` (the same `TELNYX_PUBLIC_KEY` and signature check as texts), and your code answers 200 and sends commands with the same token as texts: the direct Vercel OIDC token for `https://api.telnyx.com/v2/iam/service_accounts/<TELNYX_SERVICE_ACCOUNT_ID>`, no API key. The route must live at exactly `app/api/telnyx/voice/route.ts`.
+Only when `TELNYX_CONNECTION_ID` is set.
+
+### Calls: three ways
+
+The user picks who answers in the Telnyx dashboard (**Calls go to**); the integration sets `TELNYX_CALLS_GO_TO`. Read it before writing call code:
+
+| `TELNYX_CALLS_GO_TO` | Who answers | What you build |
+| --- | --- | --- |
+| `app` (or unset) | **Your app's code** (programmable calls, Call Control). Every call event comes to `/api/telnyx/voice`. | The webhook flow below. About $0.005 a minute. |
+| `assistant` | **The user's Telnyx AI assistant** (`TELNYX_ASSISTANT_ID`). Telnyx runs the whole call; the app gets no events. | Nothing for incoming calls. The user edits the assistant in the Telnyx dashboard. About $0.06 a minute. |
+| `forward` | **The user's phone.** Telnyx forwards to their mobile (US or Canada). | Nothing for incoming calls. About $0.012 a minute while connected. |
+| `nobody` | Callers hear busy. | Nothing. |
+
+In every mode the app can still place calls with `TELNYX_CONNECTION_ID`. When calls don't go to the app, the Call Control app's webhook isn't yours, so pass `webhook_url: "https://<production domain>/api/telnyx/voice"` in `POST /v2/calls` to get that call's events. Don't answer incoming calls in code unless the mode is `app`.
+
+### Talk to the assistant from the browser
+
+Only when `TELNYX_CALLS_GO_TO=assistant` and `TELNYX_ASSISTANT_WEB_CALLS=on`. Use `@telnyx/webrtc` (pin it, bundle it, and load it with `import()` on click so other pages don't ship it), with anonymous login to the assistant. No key and no token:
+
+```ts
+const { TelnyxRTC } = await import("@telnyx/webrtc");
+const client = new TelnyxRTC({ anonymous_login: { target_type: "ai_assistant", target_id: assistantId } });
+client.on("telnyx.ready", () => client.newCall({ destinationNumber: "", audio: true, video: false, remoteElement: audioEl }));
+client.connect();
+```
+
+- **Billing warning.** Anyone with the page open can start a call billed to the user, about $0.06 a minute, and Telnyx doesn't restrict which sites can. It's off by default; tell the user before they turn it on.
+- Ask for the microphone first, hang up after 5 minutes, and show connected and ended states.
+- Telnyx can refuse a new anonymous login (`LOGIN_FAILED`) for a minute or so right after a call: retry once after 30 s, then show "Try again in a minute".
+- Browser calls reach only the assistant: never a phone number or 911. Don't build a browser dialer.
+
+### Programmable calls (your app)
+
+Calls use Call Control: Telnyx POSTs one signed event per step to `/api/telnyx/voice` (the same `TELNYX_PUBLIC_KEY` and signature check as texts), and your code answers 200 and sends commands with the same token as texts: the direct Vercel OIDC token for `https://api.telnyx.com/v2/iam/service_accounts/<TELNYX_SERVICE_ACCOUNT_ID>`, no API key. The route must live at exactly `app/api/telnyx/voice/route.ts`.
 
 Place a call (Next.js, `telnyx` SDK):
 

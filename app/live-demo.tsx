@@ -4,7 +4,7 @@ import { CallPanel } from "./call-panel";
 import { Hero } from "./hero";
 import { MessagesPanel, type PollState } from "./messages-panel";
 import { SendPanel } from "./send-panel";
-import type { FeedResponse, PublicItem, SessionInfo } from "./types";
+import type { CallsConfig, FeedResponse, PublicItem, SessionInfo } from "./types";
 
 /**
  * Polling: every 2 s while the tab is visible, every 10 s after 2 minutes
@@ -28,8 +28,8 @@ export function LiveDemo(props: {
   formatted: string;
   registerHref: string;
   hasPassword: boolean;
-  /** Calling is set up (TELNYX_CONNECTION_ID): show the call-first demo. */
-  voice?: boolean;
+  /** Calling is set up: who answers calls, and whether this app can place them. */
+  calls?: CallsConfig;
   hasCallPassword?: boolean;
   middle: React.ReactNode;
   /** Why US texts stop at the carrier: shown only once a text was held for registration. */
@@ -86,7 +86,7 @@ export function LiveDemo(props: {
       const nowPaired = data.paired?.last4 ?? null;
       if (nowPaired && nowPaired !== pairedRef.current) {
         if (sawUnpaired.current) {
-          setToast(`This page is linked to ${nowPaired}. You can ${props.voice ? "call or text" : "text"} that phone from here.`);
+          setToast(`This page is linked to ${nowPaired}. You can ${props.calls?.canCallOut ? "call or text" : "text"} that phone from here.`);
         }
         pairedRef.current = nowPaired;
         lastChange.current = Date.now();
@@ -116,7 +116,7 @@ export function LiveDemo(props: {
     // Re-issue the pairing code when it's about to expire.
     if (session?.expiresAt && !pairedRef.current && session.expiresAt - Date.now() < 30_000) void loadSession();
     timer.current = setTimeout(tick, delay);
-  }, [loadSession, session?.expiresAt, props.voice]);
+  }, [loadSession, session?.expiresAt, props.calls?.canCallOut]);
   const itemsRef = useRef<PublicItem[]>([]);
 
   const resume = useCallback(() => {
@@ -165,9 +165,17 @@ export function LiveDemo(props: {
 
   return (
     <>
-      <Hero number={props.number} formatted={props.formatted} session={session} voice={props.voice} />
-      {props.voice ? (
-        <CallPanel items={items} paired={session?.paired ?? null} hasPassword={Boolean(props.hasCallPassword)} now={now} onCalled={onSent} />
+      <Hero number={props.number} formatted={props.formatted} session={session} calls={props.calls?.mode} />
+      {props.calls ? (
+        <CallPanel
+          calls={props.calls}
+          number={props.number}
+          items={items}
+          paired={session?.paired ?? null}
+          hasPassword={Boolean(props.hasCallPassword)}
+          now={now}
+          onCalled={onSent}
+        />
       ) : null}
       <MessagesPanel items={items} poll={poll} onResume={resume} now={now} toast={toast} unavailable={unavailable} />
       {props.middle}

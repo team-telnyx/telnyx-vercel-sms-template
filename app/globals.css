@@ -1028,3 +1028,16 @@ input:focus-visible {
 .call-me {
   margin-top: 8px;
 }
+
+/* Who answers calls (TELNYX_CALLS_GO_TO), and the browser call to the AI assistant. */
+.calls-mode {
+  margin: 0 0 12px;
+}
+
+.browser-call {
+  margin: 12px 0 16px;
+}
+
+.browser-call audio {
+  display: none;
+}

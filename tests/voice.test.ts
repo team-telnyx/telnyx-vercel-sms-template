@@ -6,7 +6,7 @@ import { POST as sessionPost } from "@/app/api/session/route";
 import { GET as feedGet, type FeedResponse } from "@/app/api/feed/route";
 import * as store from "@/lib/store";
 import { resetTelnyxTokenForTests } from "@/lib/telnyx";
-import { callRefusal, decodeState, encodeState, isServiceCode, readResult, summary } from "@/lib/voice";
+import { callbackWebhookUrl, callRefusal, decodeState, encodeState, isServiceCode, readResult, summary } from "@/lib/voice";
 import { flushAfter, memoryCache } from "./helpers";
 import { cookieFrom, queued, received, signedHeaders, stubTelnyxEnv, telnyxReply } from "./fixtures";
 
@@ -522,6 +522,67 @@ describe("POST /api/call", () => {
       expect((await callAs(null, { to: "+16465550198", password: "dial-me" })).status).toBe(429);
       expect(fetchMock).toHaveBeenCalledTimes(1);
     });
+  });
+});
+
+describe("calls go to the app, an AI assistant, your phone or nobody (TELNYX_CALLS_GO_TO)", () => {
+  it("app mode (or unset): 'Call me back' leaves the webhook to the Call Control app, as before", async () => {
+    for (const mode of ["", "app"]) {
+      vi.stubEnv("TELNYX_CALLS_GO_TO", mode);
+      const cookie = await pairedBySms();
+      fetchMock.mockResolvedValueOnce(dialed());
+      expect((await callAs(cookie)).status).toBe(200);
+      expect(sentBody()).not.toHaveProperty("webhook_url");
+      fetchMock.mockReset();
+      mem = memoryCache();
+      store.setCacheForTests(mem.cache);
+    }
+  });
+
+  it.each(["assistant", "forward", "nobody"])("%s mode: 'Call me back' still works, and its events come to this app", async (mode) => {
+    vi.stubEnv("TELNYX_CALLS_GO_TO", mode);
+    vi.stubEnv("TELNYX_VOICE_WEBHOOK_URL", "");
+    vi.stubEnv("VERCEL_PROJECT_PRODUCTION_URL", "my-app.vercel.app");
+    const cookie = await pairedBySms();
+    fetchMock.mockResolvedValueOnce(dialed());
+    expect((await callAs(cookie)).status).toBe(200);
+    expect(sentBody()).toMatchObject({ connection_id: "cc-app-1", to: CALLER, webhook_url: "https://my-app.vercel.app/api/telnyx/voice" });
+  });
+
+  it("the callback webhook prefers TELNYX_VOICE_WEBHOOK_URL, then the production domain, then the request's own domain", () => {
+    const env = (e: Record<string, string>) => ({ TELNYX_CONNECTION_ID: "cc", TELNYX_CALLS_GO_TO: "assistant", ...e });
+    expect(callbackWebhookUrl("https://x.test/api/call", env({ TELNYX_VOICE_WEBHOOK_URL: "https://set.test/api/telnyx/voice" }))).toBe(
+      "https://set.test/api/telnyx/voice",
+    );
+    expect(callbackWebhookUrl("https://x.test/api/call", env({ VERCEL_PROJECT_PRODUCTION_URL: "prod.test" }))).toBe(
+      "https://prod.test/api/telnyx/voice",
+    );
+    expect(callbackWebhookUrl("https://x.test/api/call", env({}))).toBe("https://x.test/api/telnyx/voice");
+    expect(callbackWebhookUrl("https://x.test/api/call", { TELNYX_CONNECTION_ID: "cc" })).toBeNull();
+  });
+
+  it.each(["assistant", "forward", "nobody"])("%s mode: an incoming call that reaches this app anyway is declined as busy", async (mode) => {
+    vi.stubEnv("TELNYX_CALLS_GO_TO", mode);
+    fetchMock.mockResolvedValueOnce(ok());
+    await hook(callEvent("call.initiated", {}, { id: `evt-${mode}` }));
+    expect(url()).toBe("https://api.telnyx.com/v2/calls/v3:call-1/actions/reject");
+    expect(sentBody()).toMatchObject({ cause: "USER_BUSY", command_id: `evt-${mode}` });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("in other modes, 'Call me back' calls still run the AI flow in this app", async () => {
+    vi.stubEnv("TELNYX_CALLS_GO_TO", "assistant");
+    fetchMock.mockResolvedValueOnce(ok());
+    await hook(callEvent("call.answered", {}, { dir: "out", step: "answering" }));
+    expect(url()).toBe("https://api.telnyx.com/v2/calls/v3:call-1/actions/gather_using_ai");
+  });
+
+  it("the session offers a call code only when the app answers calls", async () => {
+    expect((await newSession()).json.callCode).toMatch(/^\d{4}$/);
+    vi.stubEnv("TELNYX_CALLS_GO_TO", "assistant");
+    const s = await newSession();
+    expect(s.json.callCode).toBeNull();
+    expect(s.json.code).toBeTruthy();
   });
 });
 

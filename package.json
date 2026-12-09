@@ -10,6 +10,7 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@telnyx/webrtc": "2.28.3",
     "@vercel/functions": "3.10.5",
     "@vercel/oidc": "4.0.5",
     "next": "^16.4.5",
