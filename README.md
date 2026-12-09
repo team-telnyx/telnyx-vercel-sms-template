@@ -1,4 +1,4 @@
-# Telnyx SMS on Vercel
+# Telnyx calls and SMS on Vercel
 
 A small Next.js app for a Telnyx phone number bought through the [Vercel Marketplace](https://vercel.com/marketplace/telnyx). Deploy it, verify your identity, and text your number: the message shows up on the home page in a second, and you can text your phone back from the page. It receives texts and delivery receipts on a signed webhook and replies **PONG** to **PING**.
 
@@ -21,7 +21,7 @@ npx skills add team-telnyx/telnyx-vercel-sms-template --skill telnyx-vercel-sms
 Then paste this prompt into your coding agent:
 
 ```text
-Add a Telnyx US SMS number to this project using the Vercel CLI.
+Add a Telnyx US phone number (calls and texts) to this project using the Vercel CLI.
 
 1. Use the telnyx-vercel-sms skill. If it isn't installed, run
    `npx skills add team-telnyx/telnyx-vercel-sms-template --skill telnyx-vercel-sms`
@@ -48,7 +48,7 @@ The agent can't accept the terms, pay or do the identity check for you. It will 
 ## Before you start
 
 - **US only.** Numbers are US local numbers, and they can only send to US numbers.
-- **Prepaid balance.** You add funds in Vercel, starting at $10. Your prepaid balance pays for the number ($1.00 to activate, then $1.10 a month including SMS, with the first month prorated), for messages, and for US messaging registration fees, all at public Telnyx rates. For a refund, contact Telnyx support.
+- **Prepaid balance.** You add funds in Vercel, starting at $10. Your prepaid balance pays for the number ($1.00 to activate, then $1.10 a month including SMS, with the first month prorated), for messages, calls and US messaging registration fees, all at public Telnyx rates. For a refund, contact Telnyx support.
 - **Identity check.** Telnyx creates an account for your Vercel team. Before Telnyx assigns a phone number, a Vercel team admin completes a one-time identity check with a government photo ID and a selfie. Onfido runs the check for Telnyx. Most checks finish within a few minutes, and some take up to 24 hours.
 - **US messaging registration.** Texts to US mobile phones need a registered brand and campaign (10DLC). Receiving texts works straight away. See [Costs and timing](https://vercel.telnyx.com/docs).
 
@@ -67,8 +67,8 @@ To add Telnyx to an existing project, add it from the Marketplace and connect th
 
 **No API key is stored in your project.** Each time it needs to call Telnyx, `lib/telnyx.ts` uses the deployment's Vercel OIDC token (`getVercelOidcToken()` from `@vercel/oidc`):
 
-- **Directly**, when `TELNYX_SERVICE_ACCOUNT_ID` is set: the token is addressed to your number's Telnyx service account (`audience: "https://api.telnyx.com/v2/iam/service_accounts/<TELNYX_SERVICE_ACCOUNT_ID>"`) and sent to the Telnyx API as is. Telnyx accepts it only from a project connected to the number, in an environment it's connected for, and only to send and read messages.
-- **Exchanged** otherwise, or if Telnyx refuses the direct token (for example right after you connect a project): a token addressed to `https://vercel.telnyx.com` is exchanged at `TELNYX_TOKEN_URL` for a short-lived Telnyx token. It lasts about an hour, can only send and read messages, and only works for a project connected to the number in that environment. The app keeps it in memory and gets a new one 5 minutes before it expires. That exchange token is only sent to `TELNYX_TOKEN_URL`, never to the Telnyx API.
+- **Directly**, when `TELNYX_SERVICE_ACCOUNT_ID` is set: the token is addressed to your number's Telnyx service account (`audience: "https://api.telnyx.com/v2/iam/service_accounts/<TELNYX_SERVICE_ACCOUNT_ID>"`) and sent to the Telnyx API as is. Telnyx accepts it only from a project connected to the number, in an environment it's connected for. It acts as your number's own Telnyx service account: it can send and read messages and, when the number has calling, place and control calls. Nothing else (numbers, billing, account settings).
+- **Exchanged** otherwise, or if Telnyx refuses the direct token (for example right after you connect a project): a token addressed to `https://vercel.telnyx.com` is exchanged at `TELNYX_TOKEN_URL` for a short-lived Telnyx token. It's for the same service account as the direct token, so it can do the same things (messages, and calls when the number has calling). It lasts about an hour and only works for a project connected to the number in that environment. The app keeps it in memory and gets a new one 5 minutes before it expires. That exchange token is only sent to `TELNYX_TOKEN_URL`, never to the Telnyx API.
 
 The send form has no password, and it's still safe on a public URL:
 
@@ -85,14 +85,14 @@ Only when `TELNYX_CONNECTION_ID` is set: the Call Control app that places your n
 
 ### Calls: three ways
 
-You pick who answers calls to your number in the Telnyx dashboard (**Calls go to**). The integration sets `TELNYX_CALLS_GO_TO`, and the page says which one is on after you redeploy.
+You pick who answers calls to your number in the Telnyx dashboard you open from Vercel (Integrations → Telnyx → Open in Telnyx): open the number, then **Calls go to**. The integration sets `TELNYX_CALLS_GO_TO`, and the page says which one is on after you redeploy.
 
 | Calls go to | Who runs the call | `TELNYX_CALLS_GO_TO` | About |
 | --- | --- | --- | --- |
-| **Your app** | Your code. Telnyx sends every call event to `app/api/telnyx/voice/route.ts`, and your code decides what happens: speak, gather with AI, record, transfer. | `app` (or unset) | $0.005 a minute |
-| **Your Telnyx AI assistant** | Telnyx, no code. The assistant answers, talks and hangs up; your app isn't involved. You change its greeting and instructions in the Telnyx dashboard. | `assistant` | $0.06 a minute |
-| **Your phone** | Telnyx forwards the call to your mobile (US or Canada). | `forward` | $0.012 a minute while connected |
-| Nobody | Callers hear busy. | `nobody` | Free |
+| **Your Vercel app** | Your code. Telnyx sends every call event to `app/api/telnyx/voice/route.ts`, and your code decides what happens: speak, gather with AI, record, transfer. | `app` (or unset) | about $0.005/min received, $0.007/min placed |
+| **Telnyx AI assistant** | Telnyx, no code. The assistant answers, talks and hangs up; your app isn't involved. You change its greeting and instructions in the Telnyx dashboard. Calls end after 10 minutes (5 while browser calls are on). | `assistant` | about $0.06/min, billed per started minute |
+| **Your phone** | Telnyx forwards the call to your mobile (US or Canada). Test from another phone: Calls from that phone itself hear busy (no loops). | `forward` | about $0.012/min while connected |
+| **Nobody** | Callers hear busy. | `nobody` | Free |
 
 Whichever you pick, **Call me back** still works: your app places the call with `TELNYX_CONNECTION_ID`, and its events come to `/api/telnyx/voice`, which runs the AI conversation below. When calls don't go to your app, the call names that route as its webhook (`TELNYX_VOICE_WEBHOOK_URL`, else your production domain). If a call to your number still reaches `/api/telnyx/voice` in those modes, the route declines it as busy.
 
@@ -100,8 +100,8 @@ Whichever you pick, **Call me back** still works: your app places the call with 
 
 When calls go to your AI assistant and `TELNYX_ASSISTANT_WEB_CALLS` is `on`, the page shows **Talk to it in your browser**. It asks for the microphone and calls `TELNYX_ASSISTANT_ID` over WebRTC with the [Telnyx WebRTC SDK](https://developers.telnyx.com/docs/development/webrtc/js-sdk/how-to/authenticating-your-app)'s anonymous login: no key and no token. `app/browser-call.tsx` loads the SDK only when someone selects the button.
 
-- **It's billed to you.** Anyone with the page open can start a call to your assistant, at about $0.06 a minute. Telnyx doesn't limit which websites can start one. That's why it's off by default: you turn web calls on for the assistant in the Telnyx dashboard.
-- **5 minutes.** The page hangs up after 5 minutes, and the assistant's own time limit applies too.
+- **It's billed to you.** Anyone with the page open can start a call to your assistant, at about $0.06 a minute (each call billed for at least a minute). Telnyx doesn't limit which websites can start one. That's why it's off by default: you turn web calls on for the assistant in the Telnyx dashboard.
+- **5 minutes.** The page hangs up after 5 minutes, and while browser calls are on the assistant ends every call after 5 minutes too.
 - **Only your assistant.** Browser calls can't dial phone numbers or 911.
 - Telnyx can refuse a new browser call for a minute right after one ends. The page tries once more after 30 seconds, then says "Try again in a minute".
 
@@ -153,7 +153,7 @@ await callControl((t) =>
 
 ### Things to know
 
-- **911.** This demo never dials 911, 933 or other N11 numbers. Your number has no emergency (E911) address by default, which is standard Telnyx behaviour, so don't rely on it for emergency calls. Telnyx can't block 911 on a number, and it charges a fee for a 911 call from a number without a registered address. See Telnyx's [emergency calling policy](https://support.telnyx.com/en/articles/8712528-dialing-emergency-services).
+- **911:** like every Telnyx number, this number can call emergency services, and that can't be turned off. It has no registered emergency (E911) address, so emergency services won't get your location: don't rely on it for emergencies. Under Telnyx policy each 911 call from a number without an address incurs a fee ($100 in the US). Never dial 911 to test. This demo never dials 911, 933 or other N11 numbers. See Telnyx's [emergency calling policy](https://support.telnyx.com/en/articles/8712528-dialing-emergency-services).
 - **Consent.** US law (the TCPA) needs a person's prior consent for calls with an artificial or prerecorded voice, and an AI voice counts. Only call people who asked you to, like the phone that asked for **Call me back**. If you add recording (`record_start`), some US states need every party's consent: tell callers first.
 - **Long calls and streaming.** Telnyx runs the AI conversation, so your functions only answer short webhooks (`maxDuration` is 30 seconds). If you stream call audio to your own WebSocket instead, Vercel closes it at the function's maximum duration (300 seconds on Hobby, 800 on Pro), and the call's audio stops. Use the Telnyx AI or keep streaming for short calls.
 - **The token reaches the whole account.** Like texts, the short-lived token can list and control any call on your Telnyx account, but not numbers, billing or account settings.

@@ -16,16 +16,22 @@ function CallsGoToLine({ mode, dashboardHref }: { mode: CallsGoTo; dashboardHref
     case "assistant":
       return (
         <p className="calls-mode">
-          Calls are answered by your Telnyx AI assistant (no code).{" "}
+          Calls are answered by your Telnyx AI assistant (no code). Calls end after 10 minutes (5 while browser calls
+          are on).{" "}
           <a className="link" href={dashboardHref}>
-            Change it in the Telnyx dashboard.
+            Change it in the Telnyx dashboard
           </a>
+          : open the number, then Calls.
         </p>
       );
     case "forward":
-      return <p className="calls-mode">Calls ring your phone.</p>;
+      return (
+        <p className="calls-mode">
+          Calls ring your phone. To test, call from a different phone: calls from your forwarding phone hear busy.
+        </p>
+      );
     case "nobody":
-      return <p className="calls-mode">Calls are off for this number.</p>;
+      return <p className="calls-mode">Incoming calls hear busy (Calls go to: Nobody).</p>;
   }
 }
 

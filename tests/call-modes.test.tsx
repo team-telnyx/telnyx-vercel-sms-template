@@ -8,6 +8,7 @@
 import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
+import { generateMetadata } from "@/app/layout";
 import Home from "@/app/page";
 import { browserCallAssistantId, callsGoTo } from "@/lib/voice";
 
@@ -77,7 +78,8 @@ describe("calls modes: the page", () => {
   it("assistant: Telnyx answers, no code; call button; Call me back via your code", () => {
     const html = render(ASSISTANT);
     expect(html).toContain("Calls are answered by your Telnyx AI assistant (no code).");
-    expect(html).toContain("Change it in the Telnyx dashboard.");
+    expect(html).toContain("Change it in the Telnyx dashboard</a>: open the number, then Calls.");
+    expect(html).toContain("Calls end after 10 minutes (5 while browser calls are on).");
     expect(html).toContain('href="tel:+13125550100">Call your assistant</a>');
     expect(html).toContain("Your Telnyx AI assistant answers: Telnyx runs the whole call, no code.");
     expect(html).toContain("Call me back</button>");
@@ -89,14 +91,15 @@ describe("calls modes: the page", () => {
 
   it("forward: calls ring your phone; Call me back stays", () => {
     const html = render({ ...VOICE_APP, TELNYX_CALLS_GO_TO: "forward" });
-    expect(html).toContain("Calls ring your phone.");
+    expect(html).toContain("Calls ring your phone. To test, call from a different phone: calls from your forwarding phone hear busy.");
+    expect(html).toContain("From another phone: calls to this number ring your phone. Calls from your forwarding phone itself hear busy.");
     expect(html).toContain("Call me back</button>");
     expect(html).not.toContain(BROWSER_BUTTON);
   });
 
   it("nobody: calls are off; texting leads; Call me back stays", () => {
     const html = render({ ...VOICE_APP, TELNYX_CALLS_GO_TO: "nobody" });
-    expect(html).toContain("Calls are off for this number.");
+    expect(html).toContain("Incoming calls hear busy (Calls go to: Nobody).");
     expect(html).toContain("Text it from your phone.");
     expect(html).not.toContain('href="tel:');
     expect(html).toContain("Call me back</button>");
@@ -115,6 +118,19 @@ describe("calls modes: the page", () => {
     expect(render(ASSISTANT)).not.toContain(BROWSER_BUTTON);
     expect(render({ ...VOICE_APP, TELNYX_ASSISTANT_ID: "a1", TELNYX_ASSISTANT_WEB_CALLS: "on" })).not.toContain(BROWSER_BUTTON);
     expect(render({ TELNYX_ASSISTANT_ID: "a1", TELNYX_ASSISTANT_WEB_CALLS: "on" })).toBe(fixture("page-sms-before.html"));
+  });
+});
+
+describe("calls modes: the browser tab title", () => {
+  it("says calls only when the number has calling; SMS-only keeps its title", () => {
+    vi.stubEnv("TELNYX_CONNECTION_ID", "");
+    vi.stubEnv("TELNYX_CALLS_GO_TO", "");
+    expect(generateMetadata().title).toBe("Telnyx SMS on Vercel");
+    vi.stubEnv("TELNYX_CONNECTION_ID", "cc1");
+    expect(generateMetadata().title).toBe("Telnyx calls and SMS on Vercel");
+    vi.stubEnv("TELNYX_CONNECTION_ID", "");
+    vi.stubEnv("TELNYX_CALLS_GO_TO", "assistant");
+    expect(generateMetadata().title).toBe("Telnyx calls and SMS on Vercel");
   });
 });
 

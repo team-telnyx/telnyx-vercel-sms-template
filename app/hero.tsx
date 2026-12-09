@@ -7,7 +7,7 @@ import type { CallsGoTo, SessionInfo } from "./types";
 const HERO_LINE: Record<Exclude<CallsGoTo, "nobody">, string> = {
   app: "From your phone. Your app's code answers, with Telnyx AI doing the talking, and the call shows up here as it happens.",
   assistant: "From your phone. Your Telnyx AI assistant answers: Telnyx runs the whole call, no code.",
-  forward: "From any phone. Calls to this number ring your own phone.",
+  forward: "From another phone: calls to this number ring your phone. Calls from your forwarding phone itself hear busy.",
 };
 
 export function Hero({
